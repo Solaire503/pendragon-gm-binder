@@ -60,7 +60,59 @@ const TabBattle = {
     { value: 'huge',     label: 'Huge Battle',   rounds: 8 },
   ],
 
+  // Queue writes in click order. Capture the turn before waiting for earlier
+  // requests so a delayed action cannot be charged to the following round.
+  _writes: Promise.resolve(),
+  _pending: 0,
+  _generation: 0,
+  _revision: null,
+  _polling: false,
+  _failedFields: new Map(),
+
+  _turnKey(battle = this._battle) {
+    return battle?.id + '/' + (battle?.turnId || battle?.currentRound);
+  },
+
+  _write(method, url, body) {
+    const b = this._battle;
+    const turn = this._turnKey(b);
+    const headers = {};
+    if (b && url !== '/api/battle/create') {
+      headers['X-Battle-ID'] = b.id;
+      headers['X-Battle-Turn'] = b.turnId || String(b.currentRound || 0);
+    }
+    this._pending++;
+    this._generation++;
+    this._revision = null;
+    const send = async () => {
+      // A textarea blur fires just before the End Round click. Never fold
+      // that round if the preceding save of notes or encounter failed.
+      if (url === '/api/battle/round/end' || url === '/api/battle/finalize') {
+        for (const [path, draft] of this._failedFields) {
+          if (draft.turn !== turn) continue;
+          const retry = await API._request(path, 'PATCH', draft.body, headers);
+          if (!retry.ok) return retry;
+          this._failedFields.delete(path);
+        }
+      }
+      const res = await API._request(url, method, body, headers);
+      if (url === '/api/battle/round-notes' || url === '/api/battle/encounter') {
+        if (res.ok || res.status === 409) this._failedFields.delete(url);
+        else this._failedFields.set(url, {turn, body});
+      }
+      // Only retry a lost response when the server can recognize this action.
+      if (res.status === 0 && body?.actionId && b?.turnId)
+        return API._request(url, method, body, headers);
+      return res;
+    };
+    const result = this._writes.then(send, send);
+    this._writes = result;
+    return result.finally(() => { this._pending--; });
+  },
+
   async render() {
+    this._generation++;
+    this._revision = null;
     const panel = document.getElementById('tab-battle');
     if (!panel) return;
 
@@ -121,6 +173,7 @@ const TabBattle = {
   },
 
   _renderEmpty(panel) {
+    this._battle = null;
     const history = this._pastBattles();
     if (isGM()) {
       panel.innerHTML = `
@@ -145,15 +198,16 @@ const TabBattle = {
   },
 
   async createBattle() {
-    const res = await API.post('/api/battle/create');
+    const res = await this._write('POST', '/api/battle/create');
     if (!res.ok) {
       Toast.show(res.error || 'Failed to create battle', 'error');
       return;
     }
     this._battle = res.data.battle;
     if (STORE.year) {
-      const yr = await API.patch('/api/battle/setup', { year: STORE.year });
+      const yr = await this._write('PATCH', '/api/battle/setup', { year: STORE.year });
       if (yr.ok) this._battle.year = STORE.year;
+      else Toast.error('Could not set the campaign year. Enter it in Battle Setup.');
     }
     this.render();
   },
@@ -385,7 +439,7 @@ const TabBattle = {
   async _saveField(field, value) {
     const body = {};
     body[field] = value;
-    const res = await API.patch('/api/battle/setup', body);
+    const res = await this._write('PATCH', '/api/battle/setup', body);
     if (res.ok) {
       this._battle = res.data.battle;
       if (field === 'size') {
@@ -398,7 +452,7 @@ const TabBattle = {
   },
 
   async _saveMorale(starting) {
-    const res = await API.patch('/api/battle/setup', {
+    const res = await this._write('PATCH', '/api/battle/setup', {
       morale: { current: starting, starting: starting }
     });
     if (res.ok) this._battle = res.data.battle;
@@ -417,7 +471,7 @@ const TabBattle = {
     };
     const body = {};
     body[which] = cmd;
-    const res = await API.patch('/api/battle/setup', body);
+    const res = await this._write('PATCH', '/api/battle/setup', body);
     if (res.ok) this._battle = res.data.battle;
     else Toast.show(res.error || 'Failed to save commander', 'error');
   },
@@ -491,7 +545,7 @@ const TabBattle = {
     const name = nameInput?.value?.trim();
     if (!name) { Toast.show('Enter a name', 'error'); return; }
 
-    const res = await API.post('/api/battle/participant', {
+    const res = await this._write('POST', '/api/battle/participant', {
       name: name,
       npcId: idInput?.value || null,
       isPK: pkCheck?.checked || false,
@@ -519,7 +573,7 @@ const TabBattle = {
   },
 
   async _removeParticipant(pid) {
-    const res = await API.del('/api/battle/participant/' + pid);
+    const res = await this._write('DELETE', '/api/battle/participant/' + pid);
     if (!res.ok) { Toast.show(res.error || 'Failed', 'error'); return; }
     this._battle.participants = this._battle.participants.filter(p => p.participantId !== pid);
     if (this._battle.conroiCommanderId === pid) this._battle.conroiCommanderId = null;
@@ -659,7 +713,7 @@ const TabBattle = {
     const type = v('bs-af-type').trim();
     if (!type) { Toast.show('Enter a foe type', 'error'); return; }
 
-    const res = await API.post('/api/battle/foe', {
+    const res = await this._write('POST', '/api/battle/foe', {
       type,
       weapon: v('bs-af-weapon'),
       hp: +v('bs-af-hp') || 0,
@@ -772,7 +826,7 @@ const TabBattle = {
 
   async _doEditFoe(foeId) {
     const v = id => document.getElementById(id)?.value || '';
-    const res = await API.patch('/api/battle/foe/' + foeId, {
+    const res = await this._write('PATCH', '/api/battle/foe/' + foeId, {
       type: v('bs-ef-type').trim(),
       weapon: v('bs-ef-weapon'),
       hp: +v('bs-ef-hp') || 0,
@@ -797,7 +851,7 @@ const TabBattle = {
   },
 
   async _removeFoe(foeId) {
-    const res = await API.del('/api/battle/foe/' + foeId);
+    const res = await this._write('DELETE', '/api/battle/foe/' + foeId);
     if (!res.ok) { Toast.show(res.error || 'Failed', 'error'); return; }
     this._battle.foes = this._battle.foes.filter(f => f.foeId !== foeId);
 
@@ -806,7 +860,7 @@ const TabBattle = {
   },
 
   async beginBattle() {
-    const res = await API.post('/api/battle/start');
+    const res = await this._write('POST', '/api/battle/start');
     if (!res.ok) {
       Toast.show(res.error || 'Cannot start battle', 'error');
       return;
@@ -818,7 +872,7 @@ const TabBattle = {
 
   async abandonSetup() {
     if (!confirm('Abandon this battle setup? This cannot be undone.')) return;
-    const res = await API.del('/api/battle/abandon');
+    const res = await this._write('DELETE', '/api/battle/abandon');
     if (!res.ok) { Toast.show(res.error || 'Failed', 'error'); return; }
     this._battle = null;
     this.render();
@@ -1064,7 +1118,7 @@ const TabBattle = {
   },
 
   async _myAddKill(pid, foeId) {
-    const res = await API.post('/api/battle/my-kill', { participantId: pid, foeId });
+    const res = await this._write('POST', '/api/battle/my-kill', { participantId: pid, foeId, actionId: crypto.getRandomValues(new Uint32Array(4)).join('-') });
     if (!res.ok) { Toast.show(res.error || 'Failed to record kill', 'error'); return; }
     this._applyMyLedger(pid, res.data.killLedger);
     Toast.show('Kill recorded — ' + (res.data.kill?.type || ''), 'success');
@@ -1074,14 +1128,14 @@ const TabBattle = {
     const input = document.getElementById('bp-custom-' + pid);
     const custom = (input?.value || '').trim();
     if (!custom) { Toast.show('Name the foe first', 'error'); return; }
-    const res = await API.post('/api/battle/my-kill', { participantId: pid, custom });
+    const res = await this._write('POST', '/api/battle/my-kill', { participantId: pid, custom, actionId: crypto.getRandomValues(new Uint32Array(4)).join('-') });
     if (!res.ok) { Toast.show(res.error || 'Failed to record kill', 'error'); return; }
     this._applyMyLedger(pid, res.data.killLedger);
     Toast.show('Kill recorded — GM will set glory', 'success');
   },
 
   async _myUndoKill(pid, killId) {
-    const res = await API.post('/api/battle/my-kill', { participantId: pid, removeKillId: killId });
+    const res = await this._write('POST', '/api/battle/my-kill', { participantId: pid, removeKillId: killId });
     if (!res.ok) { Toast.show(res.error || 'Failed to remove kill', 'error'); return; }
     this._applyMyLedger(pid, res.data.killLedger);
     Toast.show('Kill removed', 'success');
@@ -1095,7 +1149,7 @@ const TabBattle = {
   },
 
   async _myMorale(delta) {
-    const res = await API.post('/api/battle/my-morale', { delta });
+    const res = await this._write('POST', '/api/battle/my-morale', { delta });
     if (!res.ok) { Toast.show(res.error || 'Failed to adjust morale', 'error'); return; }
     this._battle.morale = res.data.morale;
     const panel = document.getElementById('tab-battle');
@@ -1110,54 +1164,45 @@ const TabBattle = {
   _startBattlePoll() {
     if (this._playerPollTimer) return;
     this._playerPollTimer = setInterval(
-      () => isGM() ? this._gmPollTick() : this._playerPollTick(), 3000);
+      () => this._pollTick(), 3000);
   },
 
-  async _playerPollTick() {
-    if (isGM() || document.hidden) return;
-    if (typeof APP === 'undefined' || APP._currentTab !== 'battle') return;
+  _canPoll() {
+    if (document.hidden || APP._currentTab !== 'battle' || this._pending || this._dragActive) return false;
+    if (isGM() && this._renderedState !== 'active') return false;
+    if (document.getElementById('modalOverlay')?.hidden === false || CardPopup.isOpen()) return false;
     const ae = document.activeElement;
-    if (ae && ae.classList && ae.classList.contains('bp-custom-input')) return;
+    return !(ae?.closest('#tab-battle') && ae.matches('input, textarea, select'));
+  },
+
+  async _pollTick() {
+    if (this._polling || !this._canPoll()) return;
+    this._polling = true;
+    const generation = this._generation;
     try {
-      const res = await API.get('/api/battle/state');
-      if (!res.ok) return;
-      const nb = res.data.battle;
-      const nstate = nb ? nb.state : 'empty';
-      if (nstate !== this._renderedState) { await this.render(); return; }
-      if (nstate !== 'active') return;
-      if (JSON.stringify(nb) === JSON.stringify(this._battle)) return;
-      this._battle = nb;
+      const query = this._revision ? '?since=' + encodeURIComponent(this._revision) : '';
+      const res = await API.get('/api/battle/state' + query);
+      if (!res.ok || !res.data || generation !== this._generation || !this._canPoll()) return;
+      if (res.data.unchanged) return;
+      const next = res.data.battle;
+      const state = next?.state || 'empty';
+      if (state !== this._renderedState || next?.id !== this._battle?.id) {
+        await this.render();
+        return;
+      }
+      this._revision = res.data.revision;
+      if (state !== 'active' || JSON.stringify(next) === JSON.stringify(this._battle)) return;
+      this._battle = next;
       const panel = document.getElementById('tab-battle');
-      if (panel && panel.querySelector('.battle-player')) this._renderPlayerView(panel);
-    } catch (e) { /* silent */ }
-  },
-
-  /* GM poll: picks up player-made changes (morale, postures, passions, kills)
-     without clobbering whatever the GM is doing — skips while a modal is open,
-     a battle input is focused, or a foe drag is in progress. */
-  async _gmPollTick() {
-    if (!isGM() || document.hidden) return;
-    if (typeof APP === 'undefined' || APP._currentTab !== 'battle') return;
-    if (this._renderedState !== 'active') return;
-    if (this._dragActive) return;
-    if (typeof Modal !== 'undefined' && Modal.isOpen()) return;
-    if (typeof CardPopup !== 'undefined' && CardPopup.isOpen()) return;
-    const panel = document.getElementById('tab-battle');
-    if (!panel || !panel.querySelector('.battle-console')) return;
-    const ae = document.activeElement;
-    if (ae && panel.contains(ae) && ae.matches('input, textarea, select')) return;
-    try {
-      const res = await API.get('/api/battle/state');
-      if (!res.ok) return;
-      const nb = res.data.battle;
-      const nstate = nb ? nb.state : 'empty';
-      if (nstate !== this._renderedState) { await this.render(); return; }
-      if (JSON.stringify(nb) === JSON.stringify(this._battle)) return;
-      this._battle = nb;
-      const scrollY = window.scrollY;
-      this._renderBattleConsole(panel);
-      window.scrollTo(0, scrollY);
-    } catch (e) { /* silent */ }
+      const y = panel.scrollTop;
+      const historyOpen = panel.querySelector('.battle-history')?.open;
+      if (isGM()) this._renderBattleConsole(panel);
+      else this._renderPlayerView(panel);
+      if (historyOpen && panel.querySelector('.battle-history')) panel.querySelector('.battle-history').open = true;
+      panel.scrollTop = y;
+    } finally {
+      this._polling = false;
+    }
   },
 
   _renderBattleConsole(panel) {
@@ -1218,13 +1263,13 @@ const TabBattle = {
   },
 
   async _saveIntensity(value) {
-    const res = await API.patch('/api/battle/intensity', { intensity: value });
+    const res = await this._write('PATCH', '/api/battle/intensity', { intensity: value });
     if (!res.ok) { Toast.show(res.error || 'Failed to save intensity', 'error'); return; }
     this._battle.intensity = res.data.intensity;
   },
 
   async _swapConroiCommander(pid) {
-    const res = await API.patch('/api/battle/conroi-commander', { participantId: pid });
+    const res = await this._write('PATCH', '/api/battle/conroi-commander', { participantId: pid });
     if (!res.ok) { Toast.show(res.error || 'Failed to change commander', 'error'); return; }
     this._battle = res.data.battle;
     const bar = document.querySelector('.battle-header-bar');
@@ -1258,7 +1303,7 @@ const TabBattle = {
   },
 
   async _adjustMorale(delta) {
-    const res = await API.post('/api/battle/morale', { delta });
+    const res = await this._write('POST', '/api/battle/morale', { delta });
     if (!res.ok) { Toast.show(res.error || 'Failed', 'error'); return; }
     this._battle.morale = res.data.morale;
     const wrap = document.querySelector('.bc-morale-wrap');
@@ -1266,7 +1311,7 @@ const TabBattle = {
   },
 
   async _saveMoraleField(field, value) {
-    const res = await API.post('/api/battle/morale', { [field]: value });
+    const res = await this._write('POST', '/api/battle/morale', { [field]: value });
     if (!res.ok) { Toast.show(res.error || 'Failed', 'error'); return; }
     this._battle.morale = res.data.morale;
     const wrap = document.querySelector('.bc-morale-wrap');
@@ -1274,7 +1319,8 @@ const TabBattle = {
   },
 
   _renderEncounterCard() {
-    const enc = this._battle.encounter || {};
+    const draft = this._failedFields.get('/api/battle/encounter');
+    const enc = draft?.turn === this._turnKey() ? draft.body : this._battle.encounter || {};
     const foeOpts = this._battle.foes.map(f =>
       `<option value="${esc(f.foeId)}" ${enc.foeId === f.foeId ? 'selected' : ''}>${esc(f.type)}</option>`
     ).join('');
@@ -1311,8 +1357,10 @@ const TabBattle = {
     };
     if (body.retired && foeSel) { foeSel.disabled = true; foeSel.value = ''; body.foeId = null; }
     else if (foeSel) { foeSel.disabled = false; }
-    const res = await API.patch('/api/battle/encounter', body);
+    this._battle.encounter = body;
+    const res = await this._write('PATCH', '/api/battle/encounter', body);
     if (res.ok) this._battle.encounter = res.data.encounter;
+    else Toast.show(res.error || 'Failed to save encounter', 'error');
   },
 
   _renderParticipantCards() {
@@ -1358,7 +1406,7 @@ const TabBattle = {
           ${activeEnemies.length ? `<div class="bc-enemies-title">Fighting</div>` : ''}
           ${activeEnemies.map(e => this._renderEnemyRow(e, p.participantId)).join('')}
           ${downedEnemies.length ? this._renderDownedEnemies(downedEnemies) : ''}
-          ${p.killLedger.length ? this._renderKillLedger(p.killLedger) : ''}
+          ${p.killLedger.length ? this._renderKillLedger(p.killLedger, p.participantId) : ''}
         </div>`;
     }
 
@@ -1394,7 +1442,7 @@ const TabBattle = {
   },
 
   async _setParticipantStatus(pid, status) {
-    const res = await API.patch('/api/battle/participant/' + pid + '/status', { status });
+    const res = await this._write('PATCH', '/api/battle/participant/' + pid + '/status', { status });
     if (!res.ok) { Toast.show(res.error || 'Failed', 'error'); return; }
     const p = this._battle.participants.find(x => x.participantId === pid);
     if (p) p.status = status;
@@ -1403,7 +1451,7 @@ const TabBattle = {
   },
 
   async _setParticipantPosture(pid, posture) {
-    const res = await API.patch('/api/battle/participant/' + pid + '/posture', { posture: posture || null });
+    const res = await this._write('PATCH', '/api/battle/participant/' + pid + '/posture', { posture: posture || null });
     if (!res.ok) { Toast.show(res.error || 'Failed', 'error'); return; }
     const p = this._battle.participants.find(x => x.participantId === pid);
     if (p) p.posture = posture || null;
@@ -1438,7 +1486,7 @@ const TabBattle = {
     const name = document.getElementById('bc-passion-name')?.value?.trim();
     const result = document.getElementById('bc-passion-result')?.value;
     if (!name) { Toast.show('Enter passion name', 'error'); return; }
-    const res = await API.post('/api/battle/participant/' + pid + '/passion', { name, result });
+    const res = await this._write('POST', '/api/battle/participant/' + pid + '/passion', { name, result });
     if (!res.ok) { Toast.show(res.error || 'Failed', 'error'); return; }
     const p = this._battle.participants.find(x => x.participantId === pid);
     if (p) p.passion = res.data.participant.passion;
@@ -1494,7 +1542,7 @@ const TabBattle = {
   },
 
   async _toggleKnockdown(eid, knockedDown) {
-    const res = await API.patch('/api/battle/enemy/' + eid + '/knockdown', { knockedDown });
+    const res = await this._write('PATCH', '/api/battle/enemy/' + eid + '/knockdown', { knockedDown });
     if (!res.ok) { Toast.show(res.error || 'Failed', 'error'); return; }
     for (const p of this._battle.participants) {
       const e = (p.enemies || []).find(x => x.enemyId === eid);
@@ -1505,7 +1553,7 @@ const TabBattle = {
   },
 
   async _setEnemyWeapon(eid, weapon) {
-    const res = await API.patch('/api/battle/enemy/' + eid + '/weapon', { weapon });
+    const res = await this._write('PATCH', '/api/battle/enemy/' + eid + '/weapon', { weapon });
     if (!res.ok) { Toast.show(res.error || 'Failed to set weapon', 'error'); return; }
     for (const p of this._battle.participants) {
       const e = (p.enemies || []).find(x => x.enemyId === eid);
@@ -1528,12 +1576,39 @@ const TabBattle = {
     return `<div class="bc-downed"><div class="bc-enemies-title">Downed</div>${items}</div>`;
   },
 
-  _renderKillLedger(ledger) {
+  _scoreTally(pid, kid) {
+    const p = this._battle.participants.find(row => row.participantId === pid);
+    const k = p?.killLedger.find(row => row.killId === kid);
+    if (!k || k.enemyId) return;
+    Modal.open(`
+      <div class="modal-title">Score player tally</div>
+      <p>${esc(p.name)} · ${esc(k.type)} · Round ${esc(k.round)}</p>
+      <form id="tally-form">
+        <label class="bs-label">Glory<input class="edit-input" type="number" name="glory" min="0" required value="${esc(k.glory)}"></label>
+        <label class="bs-label">Knight Value<input class="edit-input" type="number" name="kv" min="0" step="any" required value="${esc(k.kv)}"></label>
+        <p>Updates this battle’s totals only.</p>
+        <button class="btn btn-primary" type="submit">Save scores</button>
+      </form>`);
+    document.getElementById('tally-form').onsubmit = async event => {
+      event.preventDefault();
+      const fields = event.target.elements;
+      const res = await this._write('PATCH', '/api/battle/participant/' + pid + '/tally/' + kid,
+        {glory: fields.glory.valueAsNumber, kv: fields.kv.valueAsNumber});
+      if (!res.ok) return Toast.error(res.error || 'Unable to update scores');
+      p.killLedger = res.data.killLedger;
+      Modal.close();
+      this._renderBattleConsole(document.getElementById('tab-battle'));
+    };
+  },
+
+  _renderKillLedger(ledger, pid) {
     const entries = ledger.map(k => `
       <div class="bc-kill-entry">
         <span class="bc-kill-type">${esc(k.type)}</span>
-        <span class="bc-kill-glory">${k.glory}gl</span>
-        <span class="bc-kill-round">Rd${k.round}</span>
+        <span class="bc-kill-glory">${esc(k.glory)}gl · ${esc(k.kv)} KV</span>
+        <span class="bc-kill-round">Rd${esc(k.round)}</span>
+        ${k.enemyId ? '' : `<button class="btn btn-sm btn-ghost" data-pid="${esc(pid)}" data-kid="${esc(k.killId)}"
+          onclick="TabBattle._scoreTally(this.dataset.pid,this.dataset.kid)">Score</button>`}
       </div>`
     ).join('');
     const totalGlory = ledger.reduce((s, k) => s + (k.glory || 0), 0);
@@ -1546,13 +1621,13 @@ const TabBattle = {
 
   async _adjustEnemyHP(eid, delta) {
     if (!delta) return;
-    const res = await API.patch('/api/battle/enemy/' + eid + '/hp', { delta });
+    const res = await this._write('PATCH', '/api/battle/enemy/' + eid + '/hp', { delta });
     if (!res.ok) { Toast.show(res.error || 'Failed', 'error'); return; }
     this._updateLocalEnemyHP(eid, res.data.enemy.hp);
   },
 
   async _setEnemyHP(eid, hp) {
-    const res = await API.patch('/api/battle/enemy/' + eid + '/hp', { hp });
+    const res = await this._write('PATCH', '/api/battle/enemy/' + eid + '/hp', { hp });
     if (!res.ok) { Toast.show(res.error || 'Failed', 'error'); return; }
     this._updateLocalEnemyHP(eid, res.data.enemy.hp);
   },
@@ -1567,13 +1642,14 @@ const TabBattle = {
   },
 
   async _setEnemyStatus(eid, status) {
-    const res = await API.post('/api/battle/enemy/' + eid + '/status', { status });
+    const res = await this._write('POST', '/api/battle/enemy/' + eid + '/status', { status });
     if (!res.ok) { Toast.show(res.error || 'Failed', 'error'); return; }
     for (const p of this._battle.participants) {
       const e = (p.enemies || []).find(x => x.enemyId === eid);
       if (e) {
         e.status = res.data.enemy.status;
-        if (res.data.kill) p.killLedger.push(res.data.kill);
+        if (res.data.killLedger) p.killLedger = res.data.killLedger;
+        else if (res.data.kill) p.killLedger.push(res.data.kill);
         break;
       }
     }
@@ -1582,7 +1658,7 @@ const TabBattle = {
   },
 
   async _undoEnemy(eid) {
-    const res = await API.post('/api/battle/enemy/' + eid + '/undo');
+    const res = await this._write('POST', '/api/battle/enemy/' + eid + '/undo');
     if (!res.ok) { Toast.show(res.error || 'Failed', 'error'); return; }
     for (const p of this._battle.participants) {
       const idx = (p.enemies || []).findIndex(x => x.enemyId === eid);
@@ -1687,7 +1763,7 @@ const TabBattle = {
     const type = v('bc-ae-type').trim();
     if (!type) { Toast.show('Enter a foe type', 'error'); return; }
     const hp = +v('bc-ae-hp') || 0;
-    const res = await API.post('/api/battle/participant/' + pid + '/enemy', {
+    const res = await this._write('POST', '/api/battle/participant/' + pid + '/enemy', {
       foeId,
       label: label || type,
       type,
@@ -1764,7 +1840,7 @@ const TabBattle = {
           (p.enemies || []).filter(e => e.foeId === foe.foeId)
         );
         const label = foe.type + ' #' + (existing.length + 1);
-        const res = await API.post('/api/battle/participant/' + pid + '/enemy', {
+        const res = await this._write('POST', '/api/battle/participant/' + pid + '/enemy', {
           foeId: foe.foeId, label, type: foe.type, weapon: foe.weapon,
           hp: foe.hp, maxHp: foe.hp, kv: foe.kv, glory: foe.glory,
         });
@@ -1782,18 +1858,21 @@ const TabBattle = {
   },
 
   _renderRoundNotes() {
+    const draft = this._failedFields.get('/api/battle/round-notes');
+    const notes = draft?.turn === this._turnKey() ? draft.body.notes : this._battle.roundNotes;
     return `
       <div class="bc-encounter" style="margin-top:14px">
         <label class="bs-label">GM Round Notes</label>
         <textarea class="edit-input edit-textarea" id="bc-round-notes" rows="2"
           placeholder="Notes for this round (GM only)…"
-          onchange="TabBattle._saveRoundNotes()">${esc(this._battle.roundNotes || '')}</textarea>
+          onchange="TabBattle._saveRoundNotes()">${esc(notes || '')}</textarea>
       </div>`;
   },
 
   async _saveRoundNotes() {
     const notes = document.getElementById('bc-round-notes')?.value || '';
-    const res = await API.patch('/api/battle/round-notes', { notes });
+    this._battle.roundNotes = notes;
+    const res = await this._write('PATCH', '/api/battle/round-notes', { notes });
     if (!res.ok) Toast.show(res.error || 'Failed to save notes', 'error');
   },
 
@@ -1981,7 +2060,7 @@ const TabBattle = {
 
   async _endRound() {
     if (!confirm('End Round ' + this._battle.currentRound + '?')) return;
-    const res = await API.post('/api/battle/round/end', { round: this._battle.currentRound });
+    const res = await this._write('POST', '/api/battle/round/end', { round: this._battle.currentRound });
     if (!res.ok) { Toast.show(res.error || 'Failed', 'error'); return; }
     this._battle = res.data.battle;
     this._expandedPKs.clear();
@@ -1992,7 +2071,7 @@ const TabBattle = {
 
   async _goBackRound() {
     if (!confirm('Revert to previous round? Current round changes will be lost.')) return;
-    const res = await API.post('/api/battle/round/back');
+    const res = await this._write('POST', '/api/battle/round/back');
     if (!res.ok) { Toast.show(res.error || 'Failed', 'error'); return; }
     this._battle = res.data.battle;
     Toast.show('Reverted to Round ' + this._battle.currentRound, 'success');
@@ -2001,7 +2080,7 @@ const TabBattle = {
   },
 
   async _adjustMaxRounds(delta) {
-    const res = await API.patch('/api/battle/max-rounds', { delta });
+    const res = await this._write('PATCH', '/api/battle/max-rounds', { delta });
     if (!res.ok) { Toast.show(res.error || 'Failed', 'error'); return; }
     this._battle.maxRounds = res.data.maxRounds;
     const panel = document.getElementById('tab-battle');
@@ -2012,7 +2091,7 @@ const TabBattle = {
     const rd = this._battle.currentRound;
     if (!confirm('End the battle?\n\nThis will finalize the current round (Round ' + rd +
       ') — everything recorded this round is counted — and move to the finalization screen.')) return;
-    const res = await API.post('/api/battle/finalize');
+    const res = await this._write('POST', '/api/battle/finalize');
     if (!res.ok) { Toast.show(res.error || 'Failed', 'error'); return; }
     this._battle = res.data.battle;
     Toast.show('The battle has ended', 'success');
@@ -2022,7 +2101,7 @@ const TabBattle = {
   async _abandonBattle() {
     if (!confirm('Abandon this battle? All battle data will be permanently discarded.')) return;
     if (!confirm('Are you sure? This cannot be undone.')) return;
-    const res = await API.del('/api/battle/abandon');
+    const res = await this._write('DELETE', '/api/battle/abandon');
     if (!res.ok) { Toast.show(res.error || 'Failed to abandon', 'error'); return; }
     this._battle = null;
     Toast.show('Battle abandoned', 'success');
@@ -2083,7 +2162,7 @@ const TabBattle = {
   },
 
   async _doReassignEnemy(eid, targetPid) {
-    const res = await API.post('/api/battle/enemy/' + eid + '/reassign', { targetPid });
+    const res = await this._write('POST', '/api/battle/enemy/' + eid + '/reassign', { targetPid });
     if (!res.ok) { Toast.show(res.error || 'Reassign failed', 'error'); return; }
     this._battle = res.data.battle;
     Modal.close();
@@ -2094,7 +2173,7 @@ const TabBattle = {
 
   async _resumeBattle() {
     if (!confirm('Resume the battle? This will return to the active battle console.')) return;
-    const res = await API.post('/api/battle/resume');
+    const res = await this._write('POST', '/api/battle/resume');
     if (!res.ok) { Toast.show(res.error || 'Failed to resume', 'error'); return; }
     Toast.show('Battle resumed', 'success');
     await this.render();
@@ -2108,6 +2187,17 @@ const TabBattle = {
     }
     this._battle = res.data.battle;
     const b = this._battle;
+
+    if (isGM() && b.pendingCommit) {
+      panel.innerHTML = `<div class="battle-empty">
+        <h2 class="battle-empty-title">Finish recording ${esc(b.name)}</h2>
+        <p class="battle-empty-text">The previous save was interrupted. Retry to finish the archive using the original outcome and narrative.</p>
+        <strong>${esc(BATTLE_OUTCOME_LABELS[b.pendingCommit.outcome])}</strong>
+        <p class="battle-empty-text">${esc(b.pendingCommit.gmNarrative)}</p>
+        <button class="btn btn-primary" onclick="TabBattle._commitBattle()">Retry commit</button>
+      </div>`;
+      return;
+    }
 
     const OUTCOME_OPTS = [
       { value: 'decisive_victory', label: 'Decisive Victory' },
@@ -2133,7 +2223,7 @@ const TabBattle = {
     });
 
     const participantRows = sorted.map(p => {
-      const kills = (p.killLedger || []).length;
+      const kills = p.killCount ?? (p.killLedger || []).length;
       const st = STATUS_LABELS[p.status] || p.status;
       const stCol = STATUS_COLOURS[p.status] || '#707070';
       const passionStr = p.passion
@@ -2224,7 +2314,7 @@ const TabBattle = {
     const btn = document.getElementById('battle-draft-btn');
     if (btn) { btn.disabled = true; btn.textContent = 'The chronicler writes…'; }
     const outcome = document.querySelector('input[name="battle-outcome"]:checked')?.value || '';
-    const res = await API.post('/api/battle/summary', { outcome });
+    const res = await this._write('POST', '/api/battle/summary', { outcome });
     if (btn) { btn.disabled = false; btn.textContent = '✒ Draft Summary'; }
     if (!res.ok) { Toast.show(res.error || 'Failed to draft summary', 'error'); return; }
     ta.value = res.data.summary;
@@ -2236,12 +2326,23 @@ const TabBattle = {
   },
 
   async _commitBattle() {
-    const outcome = document.querySelector('input[name="battle-outcome"]:checked')?.value;
+    if (this._pending || !this._battle) return;
+    const pending = this._battle.pendingCommit;
+    const outcome = pending?.outcome || document.querySelector('input[name="battle-outcome"]:checked')?.value;
     if (!outcome) { Toast.show('Please select an outcome', 'error'); return; }
-    const gmNarrative = document.getElementById('battle-narrative')?.value?.trim() || '';
-    if (!confirm('Commit this battle to the Chronicle? This cannot be undone.')) return;
-    const res = await API.post('/api/battle/commit', { outcome, gmNarrative });
-    if (!res.ok) { Toast.show(res.error || 'Failed to commit', 'error'); return; }
+    const gmNarrative = pending?.gmNarrative || document.getElementById('battle-narrative')?.value?.trim() || '';
+    if (!pending && !confirm('Commit this battle to the Chronicle? This cannot be undone.')) return;
+    const battleId = this._battle.id;
+    const res = await this._write('POST', '/api/battle/commit', { battleId, outcome, gmNarrative });
+    if (!res.ok) {
+      Toast.show(res.error || 'Failed to commit', 'error');
+      const check = await API.get('/api/battle/state');
+      if (check.ok && (check.data.battle?.pendingCommit || check.data.battle?.id !== battleId)) {
+        await STORE.loadFromFile();
+        await this.render();
+      }
+      return;
+    }
     this._battle = null;
     Toast.show('Battle committed to the Chronicle', 'success');
     await STORE.loadFromFile();

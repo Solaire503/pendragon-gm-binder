@@ -414,6 +414,20 @@ const FEATURES = [
 // Each entry: { version, date, sections: [{ heading, items:[] }] }
 const PATCH_NOTES = [
   {
+    version: '3.20.1',
+    date: '2026-12-31',
+    sections: [{
+      heading: 'Battle records and recovery',
+      items: [
+        'If saving a finished battle is interrupted, Retry commit resumes with the original outcome and narrative. The Chronicle keeps one entry.',
+        'GM round notes stay in the GM view and out of player and Discord Chronicle entries and summary drafts.',
+        'Battle updates refresh without repeatedly downloading unchanged rounds. A late action from an earlier round is refused.',
+        'The GM can score a player-reported foe from the knight’s Kill Ledger. This sets Glory and Knight Value for the battle only.',
+        'Reverting a round also restores its commander and foe list. Finalization counts a round where only a participant’s status changed.',
+      ],
+    }],
+  },
+  {
     version: '3.20.0',
     date: '2026-12-31',
     sections: [{

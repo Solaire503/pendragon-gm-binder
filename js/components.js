@@ -54,8 +54,8 @@ document.addEventListener('keydown', (ev) => {
 //
 // Callers decide how to react (toast, throw, silent fallback, etc.).
 const API = {
-  async _request(url, method, body) {
-    const init = { method, headers: {} };
+  async _request(url, method, body, headers = {}) {
+    const init = { method, headers: {...headers} };
     if (body != null) {
       init.headers['Content-Type'] = 'application/json';
       init.body = typeof body === 'string' ? body : JSON.stringify(body);

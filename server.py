@@ -46,7 +46,7 @@ log = logging.getLogger('pendragon')
 
 # ── PATHS ────────────────────────────────────────────────────────────────────
 
-APP_VERSION  = '3.20.0'  # keep in sync with js/app.js
+APP_VERSION  = '3.20.1'  # keep in sync with js/app.js
 BASE_DIR     = Path(__file__).parent.resolve()
 CONFIG_FILE  = BASE_DIR / 'config.json'
 SECRETS_FILE = BASE_DIR / 'secrets.env'
@@ -1236,6 +1236,7 @@ def api_player_load():
             elif isinstance(npc_list, dict):
                 for npc in npc_list.values():
                     _strip(npc)
+        _strip_battle_notes(binder)
         return app.response_class(json.dumps(binder), mimetype='application/json')
     except Exception:
         return jsonify({'error': 'Failed to load save data'}), 500
@@ -2562,44 +2563,132 @@ BATTLE_OUTCOMES = ('decisive_victory', 'victory', 'indecisive', 'defeat', 'decis
 _battle_lock = threading.RLock()
 
 
+def _battle_turn(battle):
+    return battle.get('turnId') or str(battle.get('currentRound', 0))
+
+
 def _with_battle_lock(f):
     @wraps(f)
     def wrapper(*args, **kwargs):
         with _battle_lock:
-            return f(*args, **kwargs)
+            active = _battle_document()['data']['active']
+            if active:
+                if active.get('pendingCommit') and f.__name__ != 'api_battle_commit':
+                    return jsonify(error='Finish the pending Chronicle commit first.'), 409
+                # Independent actions in the same round are serialized, not rejected.
+                # A stale tab must never apply its action to a different round.
+                expected = request.headers.get('X-Battle-ID')
+                turn = request.headers.get('X-Battle-Turn')
+                if ((expected and expected != active['id']) or
+                        (turn and turn != _battle_turn(active))):
+                    return jsonify(error='Battle or round changed. Refresh before retrying.'), 409
+            try:
+                return f(*args, **kwargs)
+            except OSError:
+                log.exception('Battle write failed')
+                return jsonify(error='Could not write battle data. Check storage and retry.'), 500
     return wrapper
 
 
-def _read_battle_file() -> dict:
-    with _battle_lock:
-        return _read_json(BATTLE_FILE, default={'active': None, 'archived': {}})
+# One process owns the battle file. Treat the cached document as immutable.
+# Keep the archive in the same atomic file (and nightly backup), but reuse its
+# serialization for the many active-only writes between battles.
+_battle_cache = None
+
+
+def _battle_stamp():
+    try:
+        stat = BATTLE_FILE.stat()
+    except FileNotFoundError:
+        return None
+    return (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+
+
+def _battle_error(message):
+    response = jsonify(error=message)
+    response.status_code = 500
+    abort(response)
+
+
+def _battle_document():
+    """Called under _battle_lock. A restore or external edit invalidates the cache."""
+    global _battle_cache
+    stamp = _battle_stamp()
+    if _battle_cache and _battle_cache['stamp'] == stamp:
+        return _battle_cache
+    if stamp is None:
+        if _battle_cache:
+            _battle_error('Battle file disappeared. Restore it before continuing.')
+        data = {'active': None, 'archived': {}}
+    else:
+        try:
+            data = json.loads(BATTLE_FILE.read_text(encoding='utf-8'))
+            if not isinstance(data, dict) or not isinstance(data.get('archived'), dict) or 'active' not in data:
+                raise ValueError()
+            active = data['active']
+            if active is not None and (not isinstance(active, dict) or not active.get('id')
+                                       or active.get('state') not in ('setup', 'active', 'finalizing')):
+                raise ValueError()
+        except (OSError, ValueError):
+            _battle_error('Cannot read battle records. Original file left intact.')
+    _battle_cache = {'stamp': stamp, 'data': data, 'revision': uuid.uuid4().hex, 'tail': None}
+    return _battle_cache
 
 
 def _get_active_battle() -> dict | None:
     with _battle_lock:
-        return _read_json(BATTLE_FILE, default={'active': None, 'archived': {}}).get('active')
+        # Mutations must remain invisible until the atomic write succeeds.
+        return copy.deepcopy(_battle_document()['data']['active'])
+
+
+def _write_battle(active, archive=None):
+    global _battle_cache
+    with _battle_lock:
+        cached = _battle_document()
+        data = {**cached['data'], 'active': active}
+        tail = cached['tail']
+        if archive is not None:
+            data['archived'] = {**data['archived'], archive['id']: archive}
+            tail = None
+        if tail is None:
+            rest = {k: v for k, v in data.items() if k != 'active'}
+            tail = json.dumps(rest, ensure_ascii=False, allow_nan=False)[1:]
+        text = '{"active":' + json.dumps(active, ensure_ascii=False, allow_nan=False) + ',' + tail
+        _atomic_write(BATTLE_FILE, text)
+        _battle_cache = {'stamp': _battle_stamp(), 'data': data, 'revision': uuid.uuid4().hex, 'tail': tail}
 
 
 def _save_active_battle(battle: dict) -> None:
-    with _battle_lock:
-        data = _read_json(BATTLE_FILE, default={'active': None, 'archived': {}})
-        data['active'] = battle
-        _write_json(BATTLE_FILE, data)
+    _write_battle(copy.deepcopy(battle))
 
 
 def _clear_active_battle() -> None:
-    with _battle_lock:
-        data = _read_json(BATTLE_FILE, default={'active': None, 'archived': {}})
-        data['active'] = None
-        _write_json(BATTLE_FILE, data)
+    _write_battle(None)
 
 
 def _archive_battle(battle: dict) -> None:
-    with _battle_lock:
-        data = _read_json(BATTLE_FILE, default={'active': None, 'archived': {}})
-        data['active'] = None
-        data.setdefault('archived', {})[battle['id']] = battle
-        _write_json(BATTLE_FILE, data)
+    _write_battle(None, archive=battle)
+
+
+def _strip_battle_notes(binder):
+    # Older Chronicle entries contain private round notes alongside public text.
+    for entries in (binder.get('chronicle') or {}).values():
+        for entry in entries:
+            if entry.get('type') == 'battle':
+                for row in (entry.get('payload') or {}).get('roundLog', []):
+                    row.pop('notes', None)
+
+
+def _gm_battle_view(battle):
+    """The round log uses names and statuses. Keep full undo snapshots on disk."""
+    if not battle:
+        return None
+    rounds = []
+    for row in battle.get('rounds', []):
+        people = row.get('snapshot', {}).get('participants', [])
+        brief = [{k: p.get(k) for k in ('participantId', 'name', 'status')} for p in people]
+        rounds.append({**row, 'snapshot': {'participants': brief}})
+    return {**battle, 'rounds': rounds}
 
 
 def _filter_battle_for_player(battle: dict, username: str) -> dict | None:
@@ -2607,7 +2696,7 @@ def _filter_battle_for_player(battle: dict, username: str) -> dict | None:
     if not battle:
         return None
     b = {k: v for k, v in battle.items()
-         if k not in ('gmNotes', 'intensity', 'roundNotes')}
+         if k not in ('gmNotes', 'intensity', 'roundNotes', 'pendingCommit')}
     b['foes'] = [{'foeId': f['foeId'], 'type': f['type']} for f in battle.get('foes', [])]
     filtered = []
     for p in battle.get('participants', []):
@@ -2630,6 +2719,8 @@ def _filter_battle_for_player(battle: dict, username: str) -> dict | None:
                 'posture': p.get('posture'),
                 'passion': p.get('passion'),
             }
+        if battle.get('state') == 'finalizing':
+            fp['killCount'] = len(p.get('killLedger', []))
         filtered.append(fp)
     b['participants'] = filtered
     b['rounds'] = [
@@ -2672,7 +2763,8 @@ def _build_encounter_label(battle, enc):
 @login_required
 def api_battle_active():
     """Lightweight poll endpoint for the IN BATTLE banner. 3s cadence."""
-    battle = _get_active_battle()
+    with _battle_lock:
+        battle = _battle_document()['data']['active']
     if not battle:
         return jsonify({'active': False})
     return jsonify({
@@ -2689,13 +2781,17 @@ def api_battle_active():
 @app.route('/api/battle/state')
 @login_required
 def api_battle_state():
-    """Full battle state, filtered by role."""
-    battle = _get_active_battle()
-    if not battle:
-        return jsonify({'battle': None})
+    """Poll with the last seen revision to skip an unchanged state transfer."""
+    with _battle_lock:
+        cached = _battle_document()
+        battle, revision = cached['data']['active'], cached['revision']
+    if request.args.get('since') == revision:
+        return jsonify(unchanged=True, revision=revision)
     if session.get('role') == 'gm':
-        return jsonify({'battle': battle})
-    return jsonify({'battle': _filter_battle_for_player(battle, session.get('username', ''))})
+        view = _gm_battle_view(battle)
+    else:
+        view = _filter_battle_for_player(battle, session.get('username', ''))
+    return jsonify(battle=view, revision=revision)
 
 
 # ── Battle API — GM Setup ────────────────────────────────────────────────────
@@ -2715,7 +2811,7 @@ def api_battle_create():
     if _get_active_battle():
         return jsonify({'error': 'A battle is already active'}), 409
     now = datetime.now(timezone.utc).isoformat()
-    battle_id = 'battle_' + str(int(time.time()))
+    battle_id = 'battle_' + uuid.uuid4().hex
     battle = {
         'id': battle_id,
         'state': 'setup',
@@ -2739,7 +2835,7 @@ def api_battle_create():
     }
     _save_active_battle(battle)
     log.info('Battle created: %s by %s', battle_id, session['username'])
-    return jsonify({'battle': battle}), 201
+    return jsonify({'battle': _gm_battle_view(battle)}), 201
 
 
 @app.route('/api/battle/setup', methods=['PATCH'])
@@ -2765,13 +2861,12 @@ def api_battle_setup():
             battle['maxRounds'] = BATTLE_DEFAULT_ROUNDS[body['size']]
     if 'morale' in body:
         m = body['morale']
-        if isinstance(m, dict):
-            battle['morale'] = {
-                'current': int(m.get('current', 0)),
-                'starting': int(m.get('starting', 0)),
-            }
+        if not isinstance(m, dict) or not all(type(m.get(k)) is int for k in ('starting', 'current')):
+            return jsonify(error='Morale values must be integers'), 422
+        starting = max(0, m['starting'])
+        battle['morale'] = {'current': max(0, min(starting, m['current'])), 'starting': starting}
     _save_active_battle(battle)
-    return jsonify({'battle': battle})
+    return jsonify({'battle': _gm_battle_view(battle)})
 
 
 @app.route('/api/battle/start', methods=['POST'])
@@ -2785,16 +2880,20 @@ def api_battle_start():
         return jsonify({'error': 'No active battle'}), 404
     if battle['state'] != 'setup':
         return jsonify({'error': 'Battle is not in setup state'}), 409
-    if not battle.get('name', '').strip():
+    if not isinstance(battle.get('name'), str) or not battle['name'].strip():
         return jsonify({'error': 'Battle needs a name'}), 422
     if not battle.get('participants'):
         return jsonify({'error': 'Add at least one participant'}), 422
     try:
-        if int(battle.get('maxRounds') or 0) < 1:
+        battle['maxRounds'] = int(battle.get('maxRounds') or 0)
+        if battle['maxRounds'] < 1:
             return jsonify({'error': 'Max rounds must be at least 1'}), 422
     except (ValueError, TypeError):
         return jsonify({'error': 'Max rounds must be at least 1'}), 422
+    if type(battle.get('year')) is not int or battle['year'] < 1:
+        return jsonify(error='Enter the campaign year before beginning the battle.'), 422
     battle['state'] = 'active'
+    battle['turnId'] = uuid.uuid4().hex
     battle['currentRound'] = 1
     battle['rounds'] = []
     battle['encounter'] = {'text': '', 'foeId': None, 'retired': False}
@@ -2803,7 +2902,7 @@ def api_battle_start():
     _rotate_battle_backup()
     _save_active_battle(battle)
     log.info('Battle started: %s (%s)', battle['name'], battle['id'])
-    return jsonify({'battle': battle})
+    return jsonify({'battle': _gm_battle_view(battle)})
 
 
 @app.route('/api/battle/foe', methods=['POST'])
@@ -2881,6 +2980,8 @@ def api_battle_delete_foe(foe_id):
     battle = _get_active_battle()
     if not battle:
         return jsonify({'error': 'No active battle'}), 404
+    if battle['state'] not in ('setup', 'active'):
+        return jsonify(error='Battle is being finalized.'), 409
     before = len(battle['foes'])
     battle['foes'] = [f for f in battle['foes'] if f['foeId'] != foe_id]
     if len(battle['foes']) == before:
@@ -2929,6 +3030,8 @@ def api_battle_remove_participant(pid):
     battle = _get_active_battle()
     if not battle:
         return jsonify({'error': 'No active battle'}), 404
+    if battle['state'] != 'setup':
+        return jsonify(error='Participants can only be removed during setup.'), 409
     before = len(battle['participants'])
     battle['participants'] = [p for p in battle['participants'] if p['participantId'] != pid]
     if len(battle['participants']) == before:
@@ -3074,6 +3177,8 @@ def api_battle_assign_enemy(pid):
     foe = None
     if foe_id:
         foe = next((f for f in battle.get('foes', []) if f['foeId'] == foe_id), None)
+        if not foe:
+            return jsonify(error='Foe type no longer exists. Refresh and select a foe.'), 409
     eid = 'e_' + _secrets_mod.token_hex(8)
     enemy = {
         'enemyId': eid,
@@ -3177,6 +3282,8 @@ def api_battle_enemy_status(eid):
     if status not in ENEMY_STATUSES:
         return jsonify({'error': f'Invalid status: {status}'}), 422
     enemy['status'] = status
+    if status in ('active', 'fled'):
+        p['killLedger'] = [k for k in p.get('killLedger', []) if k.get('enemyId') != eid]
     kill = None
     already_killed = any(k.get('enemyId') == eid for k in p.get('killLedger', []))
     if status in ('dead', 'captured', 'major_wound') and not already_killed:
@@ -3191,7 +3298,7 @@ def api_battle_enemy_status(eid):
         }
         p['killLedger'].append(kill)
     _save_active_battle(battle)
-    return jsonify({'enemy': enemy, 'kill': kill})
+    return jsonify({'enemy': enemy, 'kill': kill, 'killLedger': p['killLedger']})
 
 
 @app.route('/api/battle/enemy/<eid>/undo', methods=['POST'])
@@ -3250,7 +3357,7 @@ def api_battle_enemy_reassign(eid):
         tgt_p.setdefault('killLedger', []).extend(kills_to_move)
     _save_active_battle(battle)
     log.info('Enemy %s reassigned from %s to %s', eid, src_p['name'], tgt_p['name'])
-    return jsonify({'battle': battle})
+    return jsonify({'battle': _gm_battle_view(battle)})
 
 
 @app.route('/api/battle/participant/<pid>/control', methods=['PATCH'])
@@ -3343,7 +3450,7 @@ def api_battle_conroi_commander():
     battle['conroiCommanderId'] = pid
     _save_active_battle(battle)
     log.info('Conroi commander set to %s: %s', pid, battle['id'])
-    return jsonify({'battle': battle})
+    return jsonify({'battle': _gm_battle_view(battle)})
 
 
 def _fold_current_round(battle):
@@ -3353,6 +3460,8 @@ def _fold_current_round(battle):
         'morale': copy.deepcopy(battle['morale']),
         'encounter': copy.deepcopy(battle.get('encounter', {})),
         'roundNotes': battle.get('roundNotes', ''),
+        'conroiCommanderId': battle.get('conroiCommanderId'),
+        'foes': copy.deepcopy(battle.get('foes', [])),
     }
     enc = battle.get('encounter', {})
     morale_start = battle.get('moraleAtRoundStart', snapshot['morale']['current'])
@@ -3367,6 +3476,7 @@ def _fold_current_round(battle):
     }
     battle['rounds'].append(round_entry)
     battle['currentRound'] += 1
+    battle['turnId'] = uuid.uuid4().hex
     battle['moraleAtRoundStart'] = battle['morale']['current']
     for p in battle['participants']:
         p['posture'] = None
@@ -3387,7 +3497,15 @@ def _round_has_activity(battle):
     if morale.get('current') != battle.get('moraleAtRoundStart', morale.get('current')):
         return True
     cur = battle.get('currentRound')
+    previous = battle.get('rounds', [])
+    last = previous[-1].get('snapshot', {}).get('participants', []) if previous else []
+    statuses = {p['participantId']: p.get('status') for p in last}
     for p in battle.get('participants', []):
+        pid = p['participantId']
+        if previous and pid not in statuses:
+            return True
+        if p.get('status', 'active') != statuses.get(pid, 'active'):
+            return True
         if p.get('posture') or p.get('enemies'):
             return True
         if any(k.get('round') == cur for k in p.get('killLedger', [])):
@@ -3414,7 +3532,7 @@ def api_battle_round_end():
     _rotate_battle_backup()
     _save_active_battle(battle)
     log.info('Battle round %d ended: %s', round_entry['round'], battle['id'])
-    return jsonify({'battle': battle})
+    return jsonify({'battle': _gm_battle_view(battle)})
 
 
 @app.route('/api/battle/round/back', methods=['POST'])
@@ -3429,7 +3547,13 @@ def api_battle_round_back():
     if not battle.get('rounds'):
         return jsonify({'error': 'No previous round to revert to'}), 409
     prev = battle['rounds'].pop()
-    snap = prev.get('snapshot', {})
+    snap = prev.get('snapshot') or {}
+    if not all(key in snap for key in ('participants', 'morale', 'encounter')):
+        return jsonify(error='Previous round has no complete undo snapshot.'), 409
+    _rotate_battle_backup()
+    battle['turnId'] = uuid.uuid4().hex
+    battle['foes'] = snap.get('foes', battle.get('foes', []))
+    battle['conroiCommanderId'] = snap.get('conroiCommanderId', battle.get('conroiCommanderId'))
     battle['participants'] = copy.deepcopy(snap.get('participants', battle['participants']))
     battle['morale'] = copy.deepcopy(snap.get('morale', battle['morale']))
     battle['encounter'] = copy.deepcopy(snap.get('encounter', {'text': '', 'foeId': None, 'retired': False}))
@@ -3438,7 +3562,7 @@ def api_battle_round_back():
     battle['currentRound'] -= 1
     _save_active_battle(battle)
     log.info('Battle reverted to round %d: %s', battle['currentRound'], battle['id'])
-    return jsonify({'battle': battle})
+    return jsonify({'battle': _gm_battle_view(battle)})
 
 
 # ── Battle API — GM Finalize ─────────────────────────────────────────────────
@@ -3457,10 +3581,11 @@ def api_battle_finalize():
     if _round_has_activity(battle):
         _fold_current_round(battle)
     battle['state'] = 'finalizing'
+    battle['turnId'] = uuid.uuid4().hex
     _rotate_battle_backup()
     _save_active_battle(battle)
     log.info('Battle ended: %s (%d rounds fought)', battle['name'], len(battle.get('rounds', [])))
-    return jsonify({'battle': battle})
+    return jsonify({'battle': _gm_battle_view(battle)})
 
 
 @app.route('/api/battle/resume', methods=['POST'])
@@ -3473,9 +3598,10 @@ def api_battle_resume():
     if not battle or battle['state'] != 'finalizing':
         return jsonify({'error': 'No finalizing battle to resume'}), 404
     battle['state'] = 'active'
+    battle['turnId'] = uuid.uuid4().hex
     _save_active_battle(battle)
     log.info('Battle resumed: %s', battle['name'])
-    return jsonify({'battle': battle})
+    return jsonify({'battle': _gm_battle_view(battle)})
 
 
 # ── Battle API — Auto-summary ────────────────────────────────────────────────
@@ -3531,8 +3657,6 @@ def _build_battle_digest(battle, outcome):
         if r.get('retired'):
             parts.append('(the conroi retired to the rear)')
         parts.append(f"morale {rm.get('start', '?')} to {rm.get('end', '?')}")
-        if r.get('notes'):
-            parts.append(f"— GM round notes: {r['notes']}")
         lines.append('  ' + ', '.join(parts))
     lines.append('')
     lines.append('The conroi:')
@@ -3616,14 +3740,23 @@ def api_battle_summary():
 def api_battle_commit():
     err = _csrf_check()
     if err: return err
+    body = request.get_json(silent=True) or {}
     battle = _get_active_battle()
-    if not battle or battle.get('state') != 'finalizing':
-        return jsonify({'error': 'No battle in finalizing state'}), 400
-    body = request.get_json(force=True) or {}
-    outcome = body.get('outcome', 'indecisive')
-    if outcome not in BATTLE_OUTCOMES:
-        return jsonify({'error': 'Invalid outcome'}), 400
-    gm_narrative = str(body.get('gmNarrative', '')).strip()
+    requested = body.get('battleId')
+    if not battle or (requested and battle['id'] != requested):
+        if isinstance(requested, str) and requested in _battle_document()['data']['archived']:
+            return jsonify(ok=True, alreadyCommitted=True)
+        return jsonify(error='Battle no longer active.'), 409
+    if battle.get('state') != 'finalizing':
+        return jsonify(error='No battle in finalizing state'), 409
+    pending = battle.get('pendingCommit')
+    if pending:
+        outcome, gm_narrative = pending['outcome'], pending['gmNarrative']
+    else:
+        outcome = body.get('outcome', 'indecisive')
+        if outcome not in BATTLE_OUTCOMES:
+            return jsonify(error='Invalid outcome'), 400
+        gm_narrative = str(body.get('gmNarrative', '')).strip()
     participants = []
     for p in battle.get('participants', []):
         ledger = p.get('killLedger', [])
@@ -3638,7 +3771,7 @@ def api_battle_commit():
         })
     year_key = str(battle.get('year', ''))
     entry = {
-        'id': 'ev-' + _secrets_mod.token_hex(8),
+        'id': 'ev-' + battle['id'], 'battleId': battle['id'],
         'text': battle['name'], 'cat': 'battle',
         'ts': int(time.time() * 1000), 'type': 'battle',
         'payload': {
@@ -3664,18 +3797,37 @@ def api_battle_commit():
             ],
         },
     }
-    save_path = get_save_path()
-    if not save_path or not save_path.exists():
-        return jsonify({'error': 'Save file not found'}), 500
+    # Two atomic files cannot be changed in one rename. Persist the GM's
+    # chosen result first, then resume the same commit after any interruption.
     with _save_lock:
+        save_path = get_save_path()
+        if not save_path or not save_path.exists():
+            return jsonify(error='Save file not found'), 500
+        target = hashlib.sha256(str(save_path.resolve()).encode()).hexdigest()
+        if pending and pending['target'] != target:
+            return jsonify(error='Return to the original campaign to finish this battle.'), 409
         binder = _campaign_for_update(save_path)
-        binder.setdefault('chronicle', {}).setdefault(year_key, []).append(entry)
-        _rotate_backup(save_path)
-        _atomic_write(save_path, json.dumps(binder, indent=2))
-    battle['state'] = 'finalized'
-    battle['outcome'] = outcome
-    battle['gmNarrative'] = gm_narrative
-    _archive_battle(battle)
+        chronicle = binder.setdefault('chronicle', {})
+        existing = next((e for entries in chronicle.values() for e in entries
+                         if e.get('battleId') == battle['id'] or e.get('id') == entry['id']), None)
+        if existing and (not pending or existing.get('payload') != entry['payload']):
+            return jsonify(error='Conflicting battle record. Check the Chronicle before retrying.'), 409
+        if battle['id'] in _battle_document()['data']['archived']:
+            return jsonify(error='Battle ID already archived.'), 409
+        try:
+            if not pending:
+                battle['pendingCommit'] = {'outcome': outcome, 'gmNarrative': gm_narrative, 'target': target}
+                _save_active_battle(battle)
+            if not existing:
+                chronicle.setdefault(year_key, []).append(entry)
+                _rotate_backup(save_path)
+                _atomic_write(save_path, json.dumps(binder, indent=2))
+            battle.pop('pendingCommit', None)
+            battle.update(state='finalized', outcome=outcome, gmNarrative=gm_narrative)
+            _archive_battle(battle)
+        except OSError:
+            log.exception('Battle commit interrupted')
+            return jsonify(error='Battle commit interrupted. Retry to finish saving.'), 500
     _rotate_battle_backup()
     log.info('[Battle] Committed to chronicle: %s (year %s, %s)',
              battle['name'], year_key, outcome)
@@ -3729,6 +3881,14 @@ def api_battle_my_kill():
                 return jsonify({'killLedger': ledger})
         return jsonify({'error': 'Kill not found'}), 404
 
+    action_id = body.get('actionId')
+    if action_id:
+        if not isinstance(action_id, str) or len(action_id) > 80:
+            return jsonify(error='Invalid tally identifier'), 422
+        existing = next((k for k in ledger if k.get('actionId') == action_id), None)
+        if existing:
+            return jsonify(kill=existing, killLedger=ledger)
+
     foe_id = body.get('foeId')
     custom = str(body.get('custom', '')).strip()[:60]
     if foe_id:
@@ -3747,9 +3907,36 @@ def api_battle_my_kill():
         return jsonify({'error': 'Provide foeId or custom foe name'}), 422
     kill['killId'] = 'k_' + _secrets_mod.token_hex(8)
     kill['round'] = battle['currentRound']
+    if action_id:
+        kill['actionId'] = action_id
     ledger.append(kill)
     _save_active_battle(battle)
     return jsonify({'kill': kill, 'killLedger': ledger})
+
+
+@app.route('/api/battle/participant/<pid>/tally/<kid>', methods=['PATCH'])
+@gm_required
+@_with_battle_lock
+def api_battle_score_tally(pid, kid):
+    """Set absolute awards for a player-reported foe without changing any NPC sheet."""
+    err = _csrf_check()
+    if err: return err
+    battle = _get_active_battle()
+    if not battle or battle['state'] != 'active':
+        return jsonify(error='No battle in progress'), 409
+    participant = _find_participant(battle, pid)
+    ledger = participant.get('killLedger', []) if participant else []
+    kill = next((k for k in ledger if k.get('killId') == kid), None)
+    if not kill or kill.get('enemyId'):
+        return jsonify(error='Player tally not found'), 404
+    body = request.get_json(silent=True) or {}
+    glory, kv = body.get('glory'), body.get('kv')
+    if (type(glory) is not int or glory < 0 or type(kv) not in (int, float)
+            or kv < 0 or (isinstance(kv, float) and not math.isfinite(kv))):
+        return jsonify(error='Enter nonnegative Glory (whole number) and Knight Value.'), 422
+    kill.update(glory=glory, kv=kv)
+    _save_active_battle(battle)
+    return jsonify(killLedger=ledger)
 
 
 @app.route('/api/battle/my-morale', methods=['POST'])
@@ -4170,7 +4357,7 @@ def _rotate_battle_backup() -> None:
         if not BATTLE_FILE.exists():
             return
         BACKUP_DIR.mkdir(exist_ok=True)
-        stamp  = datetime.now().strftime('%Y%m%d_%H%M%S')
+        stamp  = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
         target = BACKUP_DIR / f'battle-state_{stamp}.json'
         shutil.copy2(BATTLE_FILE, target)
         backups = sorted(BACKUP_DIR.glob('battle-state_*.json'))
@@ -4384,6 +4571,7 @@ def api_bot_chronicle():
     binder = _load_binder()
     if binder is None:
         return jsonify({'error': 'Save file not found'}), 503
+    _strip_battle_notes(binder)
     chronicle = binder.get('chronicle', {})
     numeric_keys = []
     for y in chronicle.keys():

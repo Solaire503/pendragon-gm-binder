@@ -116,6 +116,14 @@ Run one Binder server process per campaign. Its write lock covers GM snapshots, 
 
 Before upgrading, save or export any pending GM edits. Reload old tabs after upgrading. Older clients lack the required revision and their full saves will receive HTTP 428. If review is paused, use **Retry save** in the same tab. Export JSON before closing the tab to keep a separate copy. Same-tab reload recovery depends on available session storage.
 
+## Battle recovery
+
+The active battle and archive share one atomic file, `battle-state.json`. Use a single server process. The server caches the parsed file and reuses the archive serialization until the archive changes. Every accepted change still writes the file. Keep the battle file with the campaign when restoring backups.
+
+The GM’s commit saves the chosen outcome and narrative in the active battle before writing the Chronicle and archive. If a write fails, reopen Battle Records and choose **Retry commit**. The server checks the original campaign and reuses the battle ID to avoid duplicating the entry. If the original campaign has been switched out, select it again first. For an unreadable battle file, preserve the file and restore a verified backup before continuing.
+
+Refresh all battle tabs after upgrading so actions carry the current battle and round identifiers. GM round notes are excluded from player and Discord Chronicle responses. Put details intended for players in the final narrative.
+
 ## Validation & Status
 
 Run the regression checks from the project root.
@@ -125,6 +133,7 @@ Run the regression checks from the project root.
 node tests/glory.test.cjs
 node tests/save-sync.test.cjs
 node tests/tidings.test.cjs
+node tests/battle.test.cjs
 .venv/bin/python -m unittest discover -s tests
 ```
 
