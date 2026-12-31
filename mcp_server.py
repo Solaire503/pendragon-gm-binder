@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import httpx
+from pydantic.experimental.missing_sentinel import MISSING
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
@@ -323,6 +324,7 @@ def create_npc(
         "score first if Steve wants one). "
         "If status changes to 'Dead', the NPC automatically moves to the dead list "
         "(and vice versa back to living). "
+        "Omit year_died to keep it. Pass year_died=null to clear the death year without changing status. "
         "Updatable fields: name, role, household, status, year_born, year_died, "
         "age (a shortcut: converted to year_born = campaign year − age, or year_died − age "
         "for the dead; age itself is never stored, every read computes it), "
@@ -342,7 +344,7 @@ def update_npc(
     role: str | None = None,
     status: str | None = None,
     year_born: int | None = None,
-    year_died: int | None = None,
+    year_died: int | None | MISSING = MISSING,
     age: int | None = None,
     pronoun: str | None = None,
     manor: str | None = None,
@@ -381,7 +383,7 @@ def update_npc(
     body = {}
     for key, val in {
         "name": name, "role": role, "status": status, "year_born": year_born,
-        "year_died": year_died, "age": age, "pronoun": pronoun, "manor": manor,
+        "age": age, "pronoun": pronoun, "manor": manor,
         "household": household, "faction": faction, "glory": _glory_arg(glory),
         "glory_add": _glory_arg(glory_add),
         "notes": notes, "gm_notes": gm_notes, "eligibility": eligibility, "dowry": dowry,
@@ -398,6 +400,9 @@ def update_npc(
     }.items():
         if val is not None:
             body[key] = val
+    # FastMCP fills omitted arguments with defaults before calling this function.
+    if year_died is not MISSING:
+        body["year_died"] = year_died
     if not body:
         return {"error": "No fields to update"}
     return _api("PATCH", f"/api/mcp/npc/{npc_id}", json=body)

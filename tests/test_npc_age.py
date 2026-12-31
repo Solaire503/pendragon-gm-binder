@@ -44,6 +44,18 @@ class NpcAgeTests(unittest.TestCase):
         b = json.loads(self.save.read_text())
         return next(n for n in b['living'] + b['dead'] if n['id'] == npc_id)
 
+    def test_clearing_death_year_preserves_uncertain_fate(self):
+        binder = json.loads(self.save.read_text())
+        npc = binder['living'][0]
+        npc.update(status='Unknown', year_died=488, out_of_story=True, gm_notes='Fate uncertain')
+        self.save.write_text(json.dumps(binder))
+        url = '/api/mcp/npc/' + npc['id']
+        response = self.client.patch(url, json={'year_died': None}, headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json['changed'], ['year_died'])
+        npc['year_died'] = None
+        self.assertEqual(json.loads(self.save.read_text()), binder)
+
     def test_search_and_get_report_computed_age(self):
         r = self.client.get('/api/mcp/npcs', headers=self.headers)
         self.assertEqual(r.status_code, 200, r.json)
