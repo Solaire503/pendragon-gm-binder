@@ -53,6 +53,7 @@ class FakeDiscord:
     def __init__(self):
         self.calls = []
         self.messages = {}
+        self.pins = []
         self.reactions = {}      # message_id -> {emoji: [user dicts]}
         self.poll_votes = {}     # message_id -> {answer_id: [user dicts]}
         self.next_id = 500
@@ -75,6 +76,12 @@ class FakeDiscord:
         if path.startswith(f"/guilds/{GUILD}/members/"):
             uid = path.rsplit("/", 1)[-1]
             return httpx.Response(200, json={"nick": {"1": "Steve", "2": "Rich"}.get(uid), "user": {"id": uid}})
+        if path.endswith("/messages/pins") and request.method == "GET":
+            self.pin_params = dict(request.url.params)
+            limit = int(self.pin_params["limit"])
+            before = self.pin_params.get("before")
+            pins = [p for p in self.pins if not before or p["pinned_at"] < before]
+            return httpx.Response(200, json={"items": pins[:limit], "has_more": len(pins) > limit})
         if path.endswith("/messages") and request.method == "POST":
             self.next_id += 1
             mid = str(self.next_id)
@@ -185,6 +192,7 @@ class DiscordToolTests(unittest.TestCase):
 
     def test_read_outside_round_table_is_refused(self):
         for tool, args in (("discord_read_messages", ("scheduling",)),
+                           ("discord_list_pins", ("scheduling",)),
                            ("discord_poll_results", ("300", "1")),
                            ("discord_event_rsvps", ("<#300>", "1")),
                            ("discord_delete_message", ("scheduling", "1")),
@@ -383,6 +391,26 @@ class DiscordToolTests(unittest.TestCase):
         self.assertEqual(out["messages"][0]["caliburn_kind"], "native")
         self.assertEqual(out["messages"][1]["embeds"][0]["title"], "Summons")
         self.assertTrue(out["messages"][1]["author_is_bot"])
+
+    def test_list_pins_pages_by_pin_time(self):
+        self.fake.pins = [
+            {"pinned_at": f"2026-10-0{day}T12:00:00+00:00", "message": {"id": str(day), "content": "Map"}}
+            for day in (2, 1)
+        ]
+        first = self.t["discord_list_pins"]("gm-solar", limit=1)
+        self.assertTrue(first["has_more"])
+        self.assertEqual(first["next_before"], self.fake.pins[0]["pinned_at"])
+        self.assertEqual(first["pins"][0]["content"], "Map")
+        self.assertEqual(first["pins"][0]["jump_url"], self.client.jump_url(first["channel"]["id"], "2"))
+        last = self.t["discord_list_pins"]("gm-solar", before=first["next_before"], limit=100)
+        self.assertEqual(self.fake.pin_params, {"limit": "50", "before": first["next_before"]})
+        self.assertEqual([pin["id"] for pin in last["pins"]], ["1"])
+        self.assertIsNone(last["next_before"])
+
+    def test_list_pins_empty(self):
+        result = self.t["discord_list_pins"]("gm-solar")
+        self.assertEqual(result["pins"], [])
+        self.assertIsNone(result["next_before"])
 
     def test_edit_own_embed_only(self):
         out = self.t["discord_post_announcement"]("gm-solar", "Hear ye", title="Summons", dry_run=False)

@@ -284,6 +284,12 @@ class DiscordClient:
             params["before"] = str(before)
         return self.request("GET", f"/channels/{channel_id}/messages", params=params)
 
+    def list_pins(self, channel_id: str, limit: int = 50, before: str | None = None) -> dict:
+        params = {"limit": max(1, min(int(limit), 50))}
+        if before:
+            params["before"] = before
+        return self.request("GET", f"/channels/{channel_id}/messages/pins", params=params)
+
     def create_message(self, channel_id: str, payload: dict) -> dict:
         return self.request("POST", f"/channels/{channel_id}/messages", json=payload)
 
@@ -789,6 +795,32 @@ def register(mcp, secrets: dict, client: DiscordClient | None = None):
                     "count": len(msgs),
                     "messages": [summarize_message(client, m) for m in msgs],
                     "oldest_message_id": msgs[-1]["id"] if msgs else None}
+        return _run(go)
+
+    @mcp.tool(
+        description=(
+            "List pinned messages in a readable Round Table channel by name or ID, newest pin first. "
+            "Returns message summaries, links and pin times. For older pins, pass next_before "
+            "as before (ISO 8601 timestamp). Limit 1–50."
+        )
+    )
+    def discord_list_pins(channel: str, limit: int = 50, before: str | None = None) -> dict:
+        def go():
+            chan = _chan(channel)
+            page = client.list_pins(chan["id"], limit, before)
+            pins = []
+            for item in page["items"]:
+                pin = summarize_message(client, item["message"])
+                pin["pinned_at"] = item["pinned_at"]
+                pin["jump_url"] = client.jump_url(chan["id"], pin["id"])
+                pins.append(pin)
+            return {
+                "channel": {"id": chan["id"], "name": chan["name"], "category": chan["category"]},
+                "count": len(pins),
+                "pins": pins,
+                "has_more": page["has_more"],
+                "next_before": pins[-1]["pinned_at"] if pins and page["has_more"] else None,
+            }
         return _run(go)
 
     # -- write tools ---------------------------------------------------------
