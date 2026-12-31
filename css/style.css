@@ -4092,3 +4092,71 @@ input:focus, textarea:focus, select:focus {
   .save-conflict .save-choices { grid-template-columns: 1fr; }
   .save-conflict pre { max-height: 16vh; }
 }
+
+/* Tidings of the Realm */
+.tidings {
+  display: flex; align-items: center; gap: 18px;
+  padding: 16px 20px; margin-bottom: 20px;
+  background: linear-gradient(105deg, var(--vellum-mid), var(--parchment-light) 65%, var(--vellum-mid));
+  border: 1px solid var(--parchment); border-left: 4px solid var(--verdigris);
+  border-radius: var(--radius-lg); box-shadow: inset 0 0 0 3px var(--vellum);
+}
+.tidings-seal {
+  width: 48px; height: 48px; flex: none; display: grid; place-items: center;
+  font-size: 1.7rem; border-radius: 50%; color: var(--gold-pale);
+  background: var(--verdigris); border: 3px double var(--parchment);
+}
+.tidings-story { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.tidings-label {
+  color: var(--verdigris); font: 700 .65rem var(--font-heading);
+  letter-spacing: .1em; text-transform: uppercase;
+}
+.tidings-label span { color: var(--amber-mid); }
+.tidings-story h3 { margin: 6px 0 3px; font: 700 1.1rem var(--font-display); color: var(--ink); }
+.tidings-story p {
+  margin: 0; font-size: 1rem; line-height: 1.4; color: var(--ink-soft);
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
+}
+.tidings-links { display: flex; flex-wrap: wrap; gap: 0 16px; }
+.tidings-link {
+  font: 600 .9rem var(--font-body); color: var(--verdigris); cursor: pointer;
+  background: none; border: 0; padding: 6px 0 2px; overflow-wrap: anywhere;
+}
+.tidings-link:hover { text-decoration: underline; }
+.tidings-next { flex: none; }
+
+/* Published battle records */
+.battle-empty.with-history { min-height: auto; padding: 24px 16px 4px; }
+.battle-history {
+  flex: none; width: min(920px, 94%); margin: 18px auto 36px;
+  border: 1px solid var(--parchment); border-radius: var(--radius-lg);
+  color: var(--ink); background: var(--parchment-light);
+}
+.battle-history summary {
+  background: var(--vellum-mid); cursor: pointer; padding: 14px 18px;
+  font: 700 1rem var(--font-display); color: var(--crimson); border-radius: inherit;
+}
+.battle-history summary span { float: right; font-family: var(--font-heading); color: var(--ink-mid); }
+.battle-record {
+  display: grid; grid-template-columns: 5em 1fr auto auto; align-items: center; gap: 16px;
+  background: transparent; color: var(--ink); cursor: pointer; width: 100%; padding: 16px 18px;
+  font: inherit; border: none; border-top: 1px solid var(--vellum-deep); text-align: left;
+}
+.battle-record:hover, .battle-record:focus-visible { background: var(--vellum-mid); }
+.battle-record-year, .battle-record-outcome { color: var(--amber-mid); font: 700 .78rem var(--font-heading); }
+.battle-record-title { font-size: 1.12rem; font-weight: 700; overflow-wrap: anywhere; }
+.battle-record-title small { display: block; font-size: .87rem; font-weight: 400; color: var(--ink-mid); }
+.battle-record-go, .battle-record-outcome.won { color: var(--verdigris); font-weight: 700; }
+.battle-record-outcome.lost { color: var(--crimson); }
+[data-record] { scroll-margin-top: 20px; }
+[data-record].record-highlight { outline: 3px solid var(--gold); outline-offset: 3px; border-radius: var(--radius); }
+@media (max-width: 720px) {
+  .tidings { display: block; padding: 14px 16px; }
+  .tidings-seal { display: none; }
+  .tidings-label span { display: block; margin-top: 3px; }
+  .tidings-next { margin-top: 8px; }
+  .battle-record { grid-template-columns: auto 1fr; gap: 6px; padding: 14px; }
+  .battle-record-title { grid-column: 1 / -1; grid-row: 2; }
+  .battle-record-outcome { text-align: right; }
+  .battle-record-go { grid-column: 1 / -1; }
+}

@@ -160,7 +160,7 @@ const TabNpcManors = {
         </div>` : '';
 
     return `
-      <div class="manor-stat-block" style="border:1px solid ${borderColor};${vacant ? 'border-left:3px solid var(--crimson-mid);' : trustReady ? 'border-left:3px solid var(--gold);' : ''}position:relative;cursor:default;">
+      <div class="manor-stat-block" data-record="${esc(m.id)}" style="border:1px solid ${borderColor};${vacant ? 'border-left:3px solid var(--crimson-mid);' : trustReady ? 'border-left:3px solid var(--gold);' : ''}position:relative;cursor:default;">
         ${badgeHtml}
         <div style="font-family:var(--font-display);font-size:0.88rem;color:var(--ink);margin-bottom:6px;">${esc(m.name)}</div>
         <div class="manor-key-val"><span class="key">Holder</span><span class="val">${holderHtml}</span></div>

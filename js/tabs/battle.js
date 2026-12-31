@@ -67,7 +67,7 @@ const TabBattle = {
     try {
       const res = await API.get('/api/battle/active');
       if (!res.ok) {
-        panel.innerHTML = '<p class="muted" style="padding:2rem">Could not load battle status.</p>';
+        panel.innerHTML = '<p class="muted" style="padding:2rem">Could not load battle status.</p>' + this._pastBattles();
         return;
       }
 
@@ -94,7 +94,34 @@ const TabBattle = {
     }
   },
 
+  _pastBattles(compact = false) {
+    const battles = TabChronicle.records().filter(r => r.entry.type === 'battle')
+      .sort((a, b) => b.year - a.year || (b.entry.ts || 0) - (a.entry.ts || 0));
+    if (!battles.length) return '';
+    const rows = battles.map(({year, entry}) => {
+      const p = entry.payload || {};
+      const detail = [p.location, BATTLE_SIZE_LABELS[p.size],
+        p.rounds > 0 ? p.rounds + (p.rounds === 1 ? ' round' : ' rounds') : ''].filter(Boolean);
+      const outcome = BATTLE_OUTCOME_LABELS[p.outcome] || p.outcome || 'Unrecorded';
+      const tone = ['victory', 'decisive_victory'].includes(p.outcome) ? 'won'
+        : ['defeat', 'decisive_defeat'].includes(p.outcome) ? 'lost' : '';
+      return `<button class="battle-record" data-entry="${esc(entry.id)}"
+          onclick="TabChronicle.openRecord(${year},this.dataset.entry)">
+        <span class="battle-record-year">${year} AD</span>
+        <span class="battle-record-title">${esc(p.name || entry.text)}
+          <small>${esc(detail.join(' · '))}</small></span>
+        <span class="battle-record-outcome ${tone}">${esc(outcome)}</span>
+        <span class="battle-record-go">View record →</span>
+      </button>`;
+    }).join('');
+    return `<details class="battle-history" ${compact ? '' : 'open'}>
+      <summary>Past Battles <span>${battles.length}</span></summary>
+      ${rows}
+    </details>`;
+  },
+
   _renderEmpty(panel) {
+    const history = this._pastBattles();
     if (isGM()) {
       panel.innerHTML = `
         <div class="battle-empty">
@@ -110,6 +137,10 @@ const TabBattle = {
           <h2 class="battle-empty-title">No Battle in Progress</h2>
           <p class="battle-empty-text">The field is quiet. When the GM calls the conroi to arms, the battle will appear here.</p>
         </div>`;
+    }
+    if (history) {
+      panel.querySelector('.battle-empty').classList.add('with-history');
+      panel.insertAdjacentHTML('beforeend', history);
     }
   },
 
@@ -147,7 +178,7 @@ const TabBattle = {
           <div class="battle-empty-icon">⚔</div>
           <h2 class="battle-empty-title">Preparing for Battle</h2>
           <p class="battle-empty-text">The GM is marshalling the forces. Stand ready.</p>
-        </div>`;
+        </div>${this._pastBattles(true)}`;
       return;
     }
 
@@ -287,7 +318,7 @@ const TabBattle = {
 
           </div>
         </div>
-      </div>`;
+      </div>${this._pastBattles(true)}`;
 
     this._initCommanderSearch();
   },
@@ -856,6 +887,7 @@ const TabBattle = {
         ${this._bpConroiCard(b)}
         ${this._bpFoesCard(b)}
         ${this._bpRoundLogCard(b)}
+        ${this._pastBattles(true)}
         <div class="bp-commanders">${esc(fc.name || '—')} <span class="bp-vs">vs</span> ${esc(ec.name || '—')}</div>
       </div>`;
   },
@@ -1149,6 +1181,7 @@ const TabBattle = {
             ${this._renderRoundControls()}
           </div>
         </div>
+        ${this._pastBattles(true)}
       </div>`;
   },
 
@@ -2180,7 +2213,7 @@ const TabBattle = {
         </div>` : `
         <div class="battle-empty">
           <p class="battle-empty-text">The battle is over. The chronicler writes...</p>
-        </div>`}
+        </div>${this._pastBattles(true)}`}
       </div>`;
   },
 

@@ -62,6 +62,37 @@ const TabChronicle = {
   },
 
   // ── NAVIGATION ──────────────────────────────────────────────
+  // The dashboard and battle index use the same dated, published records.
+  records(store = STORE) {
+    const rows = [];
+    for (const [key, entries] of Object.entries(store.chronicle || {})) {
+      const year = Number(key);
+      if (!Number.isInteger(year) || year < 1 || year > store.year || !Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (entry?.id && !entry.private && !entry.hidden && !entry.gmOnly)
+          rows.push({year, entry});
+      }
+    }
+    return rows;
+  },
+
+  openRecord(year, id) {
+    this._year = year;
+    APP.switchTab('chronicle');
+    this.focusRecord('tab-chronicle', id);
+  },
+
+  focusRecord(panel, id) {
+    const nodes = document.getElementById(panel).querySelectorAll('[data-record]');
+    const node = Array.from(nodes).find(el => el.dataset.record === id);
+    if (!node) return Toast.error('This record is no longer available.');
+    node.tabIndex = -1;
+    node.focus({preventScroll: true});
+    node.scrollIntoView({block: 'start'});
+    node.classList.add('record-highlight');
+    setTimeout(() => node.classList.remove('record-highlight'), 3000);
+  },
+
   prevYear() {
     const all = this._allYears();
     const idx = all.indexOf(this._year);
@@ -390,10 +421,11 @@ const TabChronicle = {
     if (!battles.length) return '';
     const cards = battles.map(e => {
       const size = (e.payload || {}).size;
-      if (size === 'fight')    return this._battleFightLine(e);
-      if (size === 'skirmish') return this._battleSkirmishCard(e);
-      if (size === 'clash')    return this._battleClashCard(e);
-      return this._battleSectionedCard(e);
+      const card = size === 'fight' ? this._battleFightLine(e)
+        : size === 'skirmish' ? this._battleSkirmishCard(e)
+        : size === 'clash' ? this._battleClashCard(e)
+        : this._battleSectionedCard(e);
+      return `<div data-record="${esc(e.id)}">${card}</div>`;
     }).join('');
 
     return `
@@ -652,7 +684,7 @@ const TabChronicle = {
       // Escape single quotes in the id for the inline onclick
       const safeId = e.id.replace(/'/g, "\\'");
       return `
-        <div style="display:flex;align-items:flex-start;gap:10px;padding:9px 14px;background:var(--vellum-mid);border:1px solid var(--vellum-deep);border-left:3px solid ${c.colour}88;border-radius:var(--radius);">
+        <div data-record="${esc(e.id)}" style="display:flex;align-items:flex-start;gap:10px;padding:9px 14px;background:var(--vellum-mid);border:1px solid var(--vellum-deep);border-left:3px solid ${c.colour}88;border-radius:var(--radius);">
           <span style="font-family:var(--font-heading);font-size:0.58rem;letter-spacing:0.07em;color:#fff;background:${c.colour};padding:2px 8px;border-radius:10px;white-space:nowrap;margin-top:2px;flex-shrink:0;">${c.label}</span>
           <div style="flex:1;font-size:0.88rem;line-height:1.55;color:var(--ink);font-weight:500;">${AtMention.render(e.text)}</div>
           ${isGM() ? `<div style="display:flex;gap:2px;flex-shrink:0;">

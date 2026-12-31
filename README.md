@@ -124,6 +124,7 @@ Run the regression checks from the project root.
 ```bash
 node tests/glory.test.cjs
 node tests/save-sync.test.cjs
+node tests/tidings.test.cjs
 .venv/bin/python -m unittest discover -s tests
 ```
 

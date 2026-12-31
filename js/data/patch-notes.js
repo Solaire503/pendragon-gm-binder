@@ -43,6 +43,7 @@ const FEATURES = [
       'Matters Requiring Attention — a living checklist that flags anything your household needs action on: treasury deficits, missing steward or heir, overdue repairs, vassal manors with no knight enfeoffed (or whose knight has fallen), household members ready for an age transition (page → squire → knighting), family members eligible for marriage, and betrothed pairs who are both now of age and ready to wed. The header shows a count of open items.',
       'Household Roster — your full household at a glance. Click any name to open their NPC card. Expand the roster to see everyone, and sort by rank, age, or A–Z.',
       'Recent Deaths — the last three years of deaths across all households, with your own household\'s losses listed first in crimson.',
+      'Tidings of the Realm draws a category, then a record. Another tale avoids recently shown records. The card stays put through ordinary refreshes.',
       'Recent Chronicle — the last five events recorded in the Chronicle across the past two years.',
       'Your data refreshes automatically every 30 seconds — you\'ll see the GM\'s updates without needing to reload.',
     ],
@@ -412,6 +413,17 @@ const FEATURES = [
 // ── PATCH NOTES ───────────────────────────────────────────────
 // Each entry: { version, date, sections: [{ heading, items:[] }] }
 const PATCH_NOTES = [
+  {
+    version: '3.20.0',
+    date: '2026-12-31',
+    sections: [{
+      heading: 'Tidings of the Realm and Past Battles',
+      items: [
+        'The dashboard draws a tale from the Binder. Follow its links to the source or choose Another tale to browse more history.',
+        'Past Battles lists recorded engagements newest first. Select one to open and highlight its entry in the Chronicle.',
+      ],
+    }],
+  },
   {
     version: '3.19.0',
     date: '2026-12-31',

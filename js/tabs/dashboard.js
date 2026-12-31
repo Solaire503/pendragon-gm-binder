@@ -146,6 +146,7 @@ const TabDashboard = {
             <div class="page-title">Anno Domini ${year}</div>
             <div class="page-subtitle" style="margin:0;">Britannia · Pendragon 6e</div>
           </div>
+          ${Tidings.render()}
           <div class="pk-cards">${pkCardsHtml}</div>
         </div>
 
@@ -598,6 +599,7 @@ const TabDashboard = {
           </div>
         </div>
 
+        ${Tidings.render()}
         <!-- CARDS GRID -->
         <div class="dashboard-layout" id="dashboardCards">
           ${attentionHtml}
