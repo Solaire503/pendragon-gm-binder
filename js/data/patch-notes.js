@@ -413,6 +413,18 @@ const FEATURES = [
 // Each entry: { version, date, sections: [{ heading, items:[] }] }
 const PATCH_NOTES = [
   {
+    version: '3.19.0',
+    date: '2026-12-31',
+    sections: [{
+      heading: 'Protecting campaign edits',
+      items: [
+        'Saving from an older GM tab now keeps independent changes made by players, other GM tabs and connected tools.',
+        'When edits compete, review the original and both proposed values. Choose Decide later to pause and Retry save to resume.',
+        'If a save fails, the Binder keeps your edits in this tab and warns you before leaving. Export JSON for a separate copy.',
+      ],
+    }],
+  },
+  {
     version: '3.18.1',
     date: '2026-10-27',
     sections: [{

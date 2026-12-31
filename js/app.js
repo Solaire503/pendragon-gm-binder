@@ -2,7 +2,7 @@
    APP.JS — Init, routing, global wiring
 ══════════════════════════════════════════════════════════════ */
 
-const APP_VERSION = '3.18.1';
+const APP_VERSION = '3.19.0';
 
 
 // ── FILE SYNC STATUS INDICATOR ────────────────────────────────
@@ -15,7 +15,39 @@ const FileSync = {
     offline: { icon: '◌', label: 'Local',   colour: '#7a7060' },
   },
 
+  chooseConflict(label, original, mine, latest) {
+    return new Promise((resolve, reject) => {
+      const dialog = document.createElement('dialog');
+      dialog.className = 'save-conflict';
+      dialog.setAttribute('aria-labelledby', 'conflict-heading');
+      dialog.innerHTML = `<h2 id="conflict-heading">Review competing edits</h2>
+        <p></p><div class="save-choices"></div>
+        <form method="dialog"><button value="later" autofocus>Decide later</button>
+        <button value="mine">Use my edit</button><button value="latest">Use server edit</button></form>`;
+      dialog.querySelector('p').textContent = label;
+      for (const [title, value] of [['Original', original], ['My edit', mine], ['Server edit', latest]]) {
+        const cell = document.createElement('section');
+        const heading = document.createElement('strong');
+        heading.textContent = title;
+        const text = document.createElement('pre');
+        text.textContent = value === undefined ? 'Absent' : JSON.stringify(value, null, 2);
+        cell.append(heading, text);
+        dialog.querySelector('.save-choices').append(cell);
+      }
+      dialog.onclose = () => {
+        dialog.remove();
+        if (dialog.returnValue === 'mine') resolve(mine);
+        else if (dialog.returnValue === 'latest') resolve(latest);
+        else reject(new DOMException('Deferred', 'AbortError'));
+      };
+      document.body.append(dialog);
+      dialog.showModal();
+    });
+  },
+
   setStatus(state) {
+    const retry = document.getElementById('retrySave');
+    if (retry) retry.hidden = state !== 'error' || !STORE._dirty;
     const icon  = document.getElementById('syncIcon');
     const label = document.getElementById('syncLabel');
     const wrap  = document.getElementById('syncStatus');
@@ -42,7 +74,7 @@ const APP = {
     AtMention.init();  // @mention autocomplete — must be after DOM ready
 
     // Try loading from configured save file
-    const loadResult = await STORE.loadFromFile();
+    const loadResult = STORE.restoreDraft() ? 'loaded' : await STORE.loadFromFile();
 
     if (loadResult === 'loaded') {
       // Great — data loaded from file, proceed normally
@@ -213,6 +245,8 @@ const APP = {
       Toast.success('Exported');
     });
 
+    document.getElementById('retrySave').onclick = () => STORE.syncToFile();
+
     // Import
     document.getElementById('btnImport').addEventListener('click', () => {
       const input = document.createElement('input');
@@ -221,11 +255,14 @@ const APP = {
         const file = e.target.files[0]; if (!file) return;
         const reader = new FileReader();
         reader.onload = async ev => {
-          if (STORE.importJSON(ev.target.result)) {
-            Toast.success('Imported — saving…');
-            // Push imported data to the server file so reload loads the right data
-            await STORE.syncToFile().catch(() => {});
-            setTimeout(() => location.reload(), 400);
+          if (STORE._dirty || STORE._saving) {
+            Toast.error('Finish saving your current edits before importing.');
+            return;
+          }
+          if (STORE.importJSON(ev.target.result) === true) {
+            STORE.save();
+            if (await STORE.syncToFile()) location.reload();
+            else this.refreshCurrentTab();
           } else { Toast.error('Import failed — invalid file'); }
         };
         reader.readAsText(file);
@@ -270,14 +307,15 @@ const APP = {
     // Multiplayer: broadcasts, presence, heartbeat
     Multiplayer.init();
 
-    // Best-effort flush on page close — sendBeacon fires even during unload.
-    // GM only: players are read-only and /api/save is @gm_required server-side.
-    window.addEventListener('beforeunload', () => {
+    // A beacon cannot carry the revision header or report a conflict.
+    window.addEventListener('beforeunload', event => {
       if (isGM() && STORE._dirty) {
-        try {
-          navigator.sendBeacon('/api/save', new Blob([STORE.exportJSON()], { type: 'application/json' }));
-        } catch(e) {}
+        event.preventDefault();
+        event.returnValue = true;
       }
+    });
+    window.addEventListener('pagehide', () => {
+      if (isGM() && STORE._dirty) STORE.rememberDraft();
     });
 
     this._applyRoleRestrictions();
@@ -552,6 +590,10 @@ const APP = {
   },
 
   async _fpConfirm(mode) {
+    if (STORE._saving || (STORE._dirty && mode !== 'new')) {
+      Toast.error('Finish saving your current edits before changing files.');
+      return;
+    }
     const sel   = document.getElementById('fpSelected')?.value?.trim();
     const fname = document.getElementById('fpFilename')?.value?.trim() || 'binder-save.json';
 
@@ -570,17 +612,11 @@ const APP = {
       // Create new file, seed with current data
       FileSync.setStatus('saving');
       try {
-        const res = await fetch('/api/new', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ saveFile: finalPath }),
-        });
-        if (!res.ok) throw new Error();
-        // Now write actual current data to it
         await STORE.saveToNewFile(finalPath);
         Toast.success('Save file created!');
       } catch(e) {
-        Toast.error('Could not create file — check the path');
+        FileSync.setStatus('error');
+        Toast.error(e.message || 'Could not create save file');
         return;
       }
     } else {

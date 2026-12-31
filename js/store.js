@@ -327,12 +327,8 @@ const STORE = {
   },
 
   addNpc(npc) {
-    // Generate ID
-    const maxId = this.allNpcs().reduce((m, n) => {
-      const num = parseInt((n.id || '').replace('npc-', ''), 10);
-      return isNaN(num) ? m : Math.max(m, num);
-    }, 0);
-    npc.id = 'npc-' + String(maxId + 1).padStart(3, '0');
+    // Concurrent GM tabs and MCP can all create NPCs from the same snapshot.
+    npc.id = 'npc-' + crypto.randomUUID();
     npc.status       = npc.status || 'Alive';
     npc.blessed      = npc.blessed      ?? false;
     npc.fate_touched = npc.fate_touched ?? false;
@@ -906,15 +902,17 @@ const STORE = {
   setYear(y) {
     this.year = y;
     this._save();
+    this._generation++;
     this._dirty = true;
-    FileSync.setStatus('unsaved');
+    FileSync.setStatus(this._paused ? 'error' : 'unsaved');
     // Sync immediately — year changes are infrequent and must not be lost on close
-    this.syncToFile();
+    if (!this._paused) this.syncToFile();
   },
 
   // ── EXPORT / IMPORT ────────────────────────────────────────
   exportJSON() {
     return JSON.stringify({
+      ...this._extraFields,
       version: DATA_VERSION,
       exported: new Date().toISOString(),
       year: this.year,
@@ -933,7 +931,11 @@ const STORE = {
   importJSON(json) {
     try {
       const data = JSON.parse(json);
-      if (!data.living || !data.dead) throw new Error('Invalid format');
+      if (!Array.isArray(data.living) || !Array.isArray(data.dead)) throw new Error('Invalid format');
+      // Keep campaign extensions that this version of the UI does not edit.
+      this._extraFields = {...data};
+      for (const key of ['living','dead','year','households','manors','relationships','treePos',
+                         'treeLock','chronicle','npcManors','exported','version']) delete this._extraFields[key];
       this.living        = data.living;
       this.dead          = data.dead;
       this.households    = data.households || JSON.parse(JSON.stringify(HOUSEHOLDS_DEFAULT));
@@ -950,7 +952,8 @@ const STORE = {
       // The file may be from an older version — this ensures migrations
       // apply even when the file is the source of truth (not localStorage).
       const fileVer = parseInt(data.version, 10) || 0;
-      localStorage.setItem(LS.VERSION, String(DATA_VERSION));
+      try { localStorage.setItem(LS.VERSION, String(DATA_VERSION)); }
+      catch (error) { console.warn('Could not cache version', error); }
       this._save();
       if (fileVer < DATA_VERSION) this._migrate(fileVer);
 
@@ -981,52 +984,135 @@ const STORE = {
   // file sync debounced by 3 seconds.
   save() {
     this._save();
+    this._generation++;
     this._dirty = true;
     this._scheduleSyncToFile();
-    FileSync.setStatus('unsaved');
+    FileSync.setStatus(this._paused ? 'error' : 'unsaved');
   },
 
   _scheduleSyncToFile() {
     clearTimeout(this._syncTimer);
+    if (this._paused) return;
     this._syncTimer = setTimeout(() => this.syncToFile(), 3000);
   },
 
-  async syncToFile() {
+  _generation: 0,
+  _revision: null,
+  _baseText: null,
+  _saving: null,
+  _paused: false,
+
+  // Serialize saves. An acknowledgement only covers the edits in that request.
+  syncToFile() {
     clearTimeout(this._syncTimer);
+    if (this._saving) return this._saving;
+    this._dirty = true;
+    this._paused = false;
+    this._saving = this._flush().finally(() => { this._saving = null; });
+    return this._saving;
+  },
+
+  _stopSaving(message) {
+    clearTimeout(this._syncTimer);
+    this._paused = window.__USER__?.role === 'gm';
+    FileSync.setStatus('error');
+    Toast.error(message);
+    return false;
+  },
+
+  async _flush() {
+    const gm = window.__USER__?.role === 'gm';
+    if (gm && (!this._revision || !this._baseText)) {
+      return this._stopSaving('Missing save revision. Export your edits before reloading.');
+    }
     FileSync.setStatus('saving');
     try {
-      const isPlayer = window.__USER__?.role !== 'gm';
-      const url  = isPlayer ? '/api/relationships' : '/api/save';
-      const body = isPlayer
-        ? JSON.stringify({ relationships: this.relationships, treePos: this.treePos, treeLock: this.treeLock })
-        : this.exportJSON();
-      const res = await fetch(url, {
-        method:  'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body,
-      });
-      if (res.ok) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const generation = this._generation;
+        const headers = {'Content-Type': 'application/json'};
+        if (gm) headers['X-Binder-Revision'] = this._revision;
+        const body = gm ? this.exportJSON() : JSON.stringify({
+          relationships: this.relationships, treePos: this.treePos, treeLock: this.treeLock
+        });
+        const res = await fetch(gm ? '/api/save' : '/api/relationships', {method: 'POST', headers, body});
+        if (gm && res.status === 409) {
+          const revision = res.headers.get('X-Binder-Revision');
+          if (!revision || revision.split('.')[0] !== this._revision.split('.')[0]) {
+            return this._stopSaving('The selected campaign changed. Export your edits before reloading.');
+          }
+          const latest = await res.text();
+          if (generation !== this._generation) continue;
+          const merged = await SaveMerge.merge(JSON.parse(this._baseText), JSON.parse(body),
+            JSON.parse(latest), FileSync.chooseConflict);
+          if (generation !== this._generation) continue;
+          if (this.importJSON(JSON.stringify(merged)) !== true) {
+            return this._stopSaving('Could not merge changes. Export your edits before reloading.');
+          }
+          this._revision = revision;
+          this._baseText = latest;
+          // Recheck under the server lock even after a human decision.
+          continue;
+        }
+        if (!res.ok) return this._stopSaving(res.status === 401
+          ? 'Session expired. Sign in again in another tab and retry this save.'
+          : 'Save failed (' + res.status + '). Changes remain in this tab.');
+        if (gm) {
+          const ack = await res.json();
+          if (!ack.ok || !ack.revision) throw new Error('Missing save acknowledgement');
+          this._baseText = body;
+          this._revision = ack.revision;
+          this._lastLoadedText = null;
+        }
+        if (generation !== this._generation) continue;
+        clearTimeout(this._syncTimer);
         this._dirty = false;
         FileSync.setStatus('saved');
-      } else {
-        FileSync.setStatus('error');
-        console.warn('File save failed:', res.status);
-        if (res.status === 401) {
-          // 401 = session died (24h lifetime, or signed in on another device)
-          Toast.error('Your login session has expired — refresh the page and sign in again. This change was NOT saved.');
-        } else {
-          Toast.error(`Save failed (${res.status}) — data not written to disk`);
-        }
+        return true;
       }
-    } catch(e) {
-      FileSync.setStatus('offline');
-      Toast.error('Save failed — server unreachable');
+      return this._stopSaving('Changes are still arriving. Retry to finish saving.');
+    } catch (error) {
+      if (error.name === 'AbortError') return this._stopSaving('Save paused. Retry to review your edits.');
+      console.warn('Save failed', error);
+      return this._stopSaving('Save unconfirmed. Changes remain in this tab. Retry when ready.');
     }
+  },
+
+  // A tab-scoped recovery copy survives a reload without mixing GM tabs.
+  rememberDraft() {
+    try {
+      sessionStorage.setItem('pb_draft_' + window.__USER__.username, JSON.stringify({
+        base: this._baseText, revision: this._revision, edits: this.exportJSON()
+      }));
+    } catch (error) { console.warn('Could not store recovery copy', error); }
+  },
+
+  restoreDraft() {
+    if (window.__USER__?.role !== 'gm') return false;
+    try {
+      const key = 'pb_draft_' + window.__USER__.username;
+      const draft = JSON.parse(sessionStorage.getItem(key));
+      if (!draft) return false;
+      if (!confirm('Recover unsaved Binder edits from this tab? Cancel discards the recovery copy.')) {
+        sessionStorage.removeItem(key);
+        return false;
+      }
+      if (this.importJSON(draft.edits) !== true) return false;
+      this._baseText = draft.base;
+      this._revision = draft.revision;
+      this._dirty = true;
+      this._paused = true;
+      FileSync.setStatus('error');
+      sessionStorage.removeItem(key);
+      return true;
+    } catch (error) { console.warn('Could not restore draft', error); return false; }
   },
 
   // Check server config and load save file.
   // Returns: 'loaded' | 'no_config' | 'file_missing' | 'offline'
   async loadFromFile() {
+    if (this._dirty || this._saving) return 'pending';
+    const generation = this._generation;
+    const requestId = this._loadId = (this._loadId || 0) + 1;
     try {
       const cfgRes = await fetch('/api/config');
       if (!cfgRes.ok) return 'offline';
@@ -1041,6 +1127,8 @@ const STORE = {
       if (!res.ok) return 'offline';
 
       const text = await res.text();
+      if (this._dirty || this._saving || generation !== this._generation || requestId !== this._loadId) return 'pending';
+      const revision = res.headers.get('X-Binder-Revision');
       // If server returned a status object rather than save data
       try {
         const maybe = JSON.parse(text);
@@ -1049,13 +1137,19 @@ const STORE = {
 
       // Identical to the last poll — skip the import so callers don't
       // tear down and re-render the page for data that hasn't changed.
-      if (text === this._lastLoadedText) {
+      if (text === this._lastLoadedText && revision === this._revision) {
         if (!this._dirty) FileSync.setStatus('saved');
         return 'unchanged';
       }
 
       const ok = this.importJSON(text);
-      if (ok === true) { this._lastLoadedText = text; if (!this._dirty) FileSync.setStatus('saved'); return 'loaded'; }
+      if (ok === true) {
+        this._lastLoadedText = text;
+        this._revision = revision;
+        this._baseText = revision ? text : null;
+        if (!this._dirty) FileSync.setStatus('saved');
+        return 'loaded';
+      }
       if (ok === 'corrupt') return 'corrupt';
       return 'offline';
 
@@ -1065,20 +1159,27 @@ const STORE = {
     }
   },
 
-  // Write current in-memory data to a brand-new save file path.
-  // Note: the caller (_fpConfirm in app.js) already POSTed to /api/new to set
-  // the config, so we only need to sync the data here.
   async saveToNewFile(filePath) {
-    try {
-      await this.syncToFile();
-      return true;
-    } catch(e) { return false; }
+    clearTimeout(this._syncTimer);
+    const generation = this._generation;
+    const body = this.exportJSON();
+    const res = await fetch('/api/new', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({saveFile: filePath, snapshot: JSON.parse(body)}),
+    });
+    const ack = await res.json();
+    if (!res.ok || !ack.ok || !ack.revision) throw new Error(ack.error || 'Could not create save file');
+    this._revision = ack.revision;
+    this._baseText = body;
+    this._paused = false;
+    if (generation !== this._generation) throw new Error('New file created. Retry to save your latest changes.');
+    this._dirty = false;
   },
 
   startPeriodicSync() {
     clearInterval(this._periodicTimer);
     this._periodicTimer = setInterval(() => {
-      if (this._dirty) this.syncToFile();
+      if (this._dirty && !this._paused) this.syncToFile();
     }, 5 * 60 * 1000);
   },
 };

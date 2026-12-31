@@ -4,6 +4,7 @@ Handles auth, sessions, role-based access, and all API endpoints.
 """
 
 import copy
+import hashlib
 import hmac
 import json
 import logging
@@ -27,7 +28,7 @@ from email.mime.text import MIMEText
 from functools import wraps
 from pathlib import Path
 
-from flask import (Flask, jsonify, redirect, render_template_string,
+from flask import (Flask, abort, jsonify, redirect, render_template_string,
                    request, send_from_directory, session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
@@ -45,7 +46,7 @@ log = logging.getLogger('pendragon')
 
 # ── PATHS ────────────────────────────────────────────────────────────────────
 
-APP_VERSION  = '3.18.1'  # keep in sync with js/app.js
+APP_VERSION  = '3.19.0'  # keep in sync with js/app.js
 BASE_DIR     = Path(__file__).parent.resolve()
 CONFIG_FILE  = BASE_DIR / 'config.json'
 SECRETS_FILE = BASE_DIR / 'secrets.env'
@@ -1135,10 +1136,45 @@ def api_set_config():
         if 'anthropicKey' in data:
             log.info('[Config] API key change via UI ignored — edit secrets.env directly.')
 
-        save_config(cfg)
+        with _save_lock:
+            save_config(cfg)
         return jsonify({'ok': True})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
+
+
+def _revision(path, text):
+    """All writers change the content stamp automatically, including scoped edits.
+    Keep file identity separate so clients never merge different campaigns.
+    The compare/write lock assumes one server process per campaign.
+    """
+    return hashlib.sha256(str(path.resolve()).encode()).hexdigest() + '.' + hashlib.sha256(text.encode()).hexdigest()
+
+
+def _campaign_for_update(path):
+    # A missing or unreadable campaign must never turn into an empty campaign.
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if _valid_snapshot(data):
+            return data
+    except (OSError, ValueError):
+        pass
+    response = jsonify(error='Cannot read campaign. Original file left intact.')
+    response.status_code = 500
+    abort(response)
+
+
+def _valid_snapshot(data):
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), list) for k in ('living', 'dead')):
+        return False
+    seen = set()
+    for npc in data['living'] + data['dead']:
+        key = npc.get('id') if isinstance(npc, dict) else None
+        if not isinstance(key, str) or not key or key in seen:
+            return False
+        seen.add(key)
+    relationships = data.get('relationships', [])
+    return isinstance(relationships, list) and all(isinstance(r, dict) for r in relationships)
 
 
 @app.route('/api/load')
@@ -1151,9 +1187,11 @@ def api_load():
         return jsonify({'status': 'file_missing', 'path': path.name})
     try:
         data = path.read_text(encoding='utf-8')
-        json.loads(data)  # validate
+        if not _valid_snapshot(json.loads(data)):
+            return jsonify(error='Invalid campaign structure'), 500
         log.info('[Load] %s (%s bytes)', path.name, f'{len(data):,}')
-        return app.response_class(data, mimetype='application/json')
+        return app.response_class(data, mimetype='application/json',
+                                  headers={'X-Binder-Revision': _revision(path, data), 'Cache-Control': 'no-store'})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -1212,40 +1250,35 @@ def api_save():
         body = request.get_data(as_text=True)
         if not body:
             return jsonify({'error': 'empty body'}), 400
-        json.loads(body)  # validate
+        snapshot = json.loads(body)
+        if not _valid_snapshot(snapshot):
+            return jsonify(error='Invalid campaign or duplicate NPC IDs'), 400
+        expected = request.headers.get('X-Binder-Revision')
+        if not expected:
+            return jsonify(error='Export unsaved edits and reload the Binder before saving.'), 428
 
-        path = get_save_path()
-        if not path:
-            return jsonify({'error': 'No save file configured'}), 400
-
-        path.parent.mkdir(parents=True, exist_ok=True)
         with _save_lock:
-            # Merge: preserve any relationships saved by players via /api/relationships
-            # since the GM's in-memory copy may be stale relative to the on-disk version.
-            if path.exists():
-                _rotate_backup(path)
-                try:
-                    disk_binder = json.loads(path.read_text(encoding='utf-8'))
-                    gm_binder   = json.loads(body)
-                    disk_rels = disk_binder.get('relationships', [])
-                    gm_rels   = gm_binder.get('relationships', [])
-                    # GM's copy is authoritative — start from it, keyed by rel id.
-                    merged_by_id = {r.get('id'): r for r in gm_rels if isinstance(r, dict) and r.get('id')}
-                    # Layer in any player-saved rels from disk that the GM doesn't have.
-                    for r in disk_rels:
-                        if not isinstance(r, dict):
-                            continue
-                        rid = r.get('id')
-                        if rid and rid not in merged_by_id:
-                            merged_by_id[rid] = r
-                    gm_binder['relationships'] = list(merged_by_id.values())
-                    cleared = _normalize_npc_ages(gm_binder)
-                    if cleared:
-                        log.info('[Save] Cleared stale stored age on %d NPCs (age is computed from year_born)', cleared)
-                    body = json.dumps(gm_binder, ensure_ascii=False)
-                except Exception as e:
-                    log.warning('[Save] Relationship merge failed: %s', e)
+            path = get_save_path()
+            if not path:
+                return jsonify(error='No save file configured'), 400
+            try:
+                current = path.read_text(encoding='utf-8')
+                if not _valid_snapshot(json.loads(current)):
+                    raise ValueError()
+            except (OSError, ValueError):
+                return jsonify(error='Cannot read campaign. Original file left intact.'), 500
+            revision = _revision(path, current)
+            if expected != revision:
+                return app.response_class(current, status=409, mimetype='application/json',
+                                          headers={'X-Binder-Revision': revision, 'Cache-Control': 'no-store'})
+
+            # The GM has seen this exact revision. Missing relationships can
+            # therefore be intentional deletions. Stale snapshots merge in JS.
+            _normalize_npc_ages(snapshot)
+            body = json.dumps(snapshot, ensure_ascii=False)
+            _rotate_backup(path)
             _atomic_write(path, body)
+            revision = _revision(path, body)
 
         now = datetime.now().strftime('%H:%M:%S')
         log.info('[Save] %s — %s bytes at %s', path.name, f'{len(body):,}', now)
@@ -1254,7 +1287,7 @@ def api_save():
             log.info('[Restart] Save complete — restarting now...')
             threading.Thread(target=_do_restart, daemon=True).start()
 
-        return jsonify({'ok': True, 'bytes': len(body), 'time': now})
+        return jsonify(ok=True, bytes=len(body), time=now, revision=revision)
     except json.JSONDecodeError as e:
         return jsonify({'error': 'Invalid JSON: ' + str(e)}), 400
     except Exception as e:
@@ -1285,10 +1318,7 @@ def api_save_relationships():
         return jsonify({'error': 'No save file configured'}), 400
 
     with _save_lock:
-        try:
-            binder = json.loads(path.read_text(encoding='utf-8'))
-        except Exception:
-            return jsonify({'error': 'Failed to read save data'}), 500
+        binder = _campaign_for_update(path)
 
         if session.get('role') != 'gm':
             user_hh = (session.get('household') or '').lower()
@@ -1374,15 +1404,20 @@ def api_new():
         if path.suffix != '.json':
             return jsonify({'error': 'Save file must have a .json extension'}), 400
         path.parent.mkdir(parents=True, exist_ok=True)
-        empty = json.dumps({'version': 1, 'year': 498,
-                            'living': [], 'dead': [], 'households': [],
-                            'manors': {}, 'relationships': [], 'treePos': {}})
-        _atomic_write(path, empty)
-        cfg = load_config()
-        cfg['saveFile'] = str(path)
-        save_config(cfg)
+        snapshot = data.get('snapshot')
+        if not _valid_snapshot(snapshot):
+            return jsonify(error='A complete campaign is required'), 400
+        _normalize_npc_ages(snapshot)
+        body = json.dumps(snapshot, ensure_ascii=False)
+        with _save_lock:
+            if path.exists():
+                return jsonify(error='File already exists. Choose a new filename.'), 409
+            _atomic_write(path, body)
+            cfg = load_config()
+            cfg['saveFile'] = str(path)
+            save_config(cfg)
         log.info('[New] Created %s', path)
-        return jsonify({'ok': True, 'saveFile': str(path)})
+        return jsonify(ok=True, saveFile=str(path), revision=_revision(path, body))
     except Exception as e:
         return jsonify({'error': 'Could not create save file'}), 500
 
@@ -1504,7 +1539,7 @@ def api_succession():
 
     # Hold _save_lock for the full read-modify-write to prevent TOCTOU races.
     with _save_lock:
-        save_data = json.loads(path.read_text(encoding='utf-8'))
+        save_data = _campaign_for_update(path)
         living    = save_data.get('living', [])
         dead      = save_data.get('dead', [])
 
@@ -1722,7 +1757,7 @@ def api_approve_submission(sub_id):
     if not save_path or not save_path.exists():
         return jsonify({'error': 'save file not found'}), 500
     with _save_lock:
-        binder = json.loads(save_path.read_text(encoding='utf-8'))
+        binder = _campaign_for_update(save_path)
         if 'chronicle' not in binder:
             binder['chronicle'] = {}
         if year_key not in binder['chronicle']:
@@ -3633,7 +3668,7 @@ def api_battle_commit():
     if not save_path or not save_path.exists():
         return jsonify({'error': 'Save file not found'}), 500
     with _save_lock:
-        binder = json.loads(save_path.read_text(encoding='utf-8'))
+        binder = _campaign_for_update(save_path)
         binder.setdefault('chronicle', {}).setdefault(year_key, []).append(entry)
         _rotate_backup(save_path)
         _atomic_write(save_path, json.dumps(binder, indent=2))
@@ -3794,7 +3829,7 @@ def api_purge_npc(npc_id):
     save_path = get_save_path()
     if save_path and save_path.exists():
         with _save_lock:
-            save_data = _read_json(save_path, default={})
+            save_data = _campaign_for_update(save_path)
             changed = False
             for key in ('treePos', 'treeLock'):
                 bucket = save_data.get(key)
@@ -3862,7 +3897,7 @@ def api_npc_household_update(npc_id):
     if not save_path or not save_path.exists():
         return jsonify({'error': 'Save file not found'}), 500
     with _save_lock:
-        binder = json.loads(save_path.read_text(encoding='utf-8'))
+        binder = _campaign_for_update(save_path)
         npc = next((n for n in binder.get('living', []) if n.get('id') == npc_id), None) \
            or next((n for n in binder.get('dead', []) if n.get('id') == npc_id), None)
         if npc is None:
@@ -5093,13 +5128,8 @@ def api_mcp_create_npc():
         return jsonify({'error': 'Save file not found'}), 503
 
     with _save_lock:
-        binder = _read_json(save_path, default={})
-        living = binder.get('living', [])
-        dead = binder.get('dead', [])
-        if isinstance(living, dict):
-            living = list(living.values())
-        if isinstance(dead, dict):
-            dead = list(dead.values())
+        binder = _campaign_for_update(save_path)
+        living = binder['living']
 
         if data.get('year_born') is None:
             yb, age_err = _age_to_year_born(data, binder)
@@ -5108,11 +5138,7 @@ def api_mcp_create_npc():
             if yb is not None:
                 data['year_born'] = yb
 
-        existing_ids = {n.get('id') for n in living + dead if n.get('id')}
-        npc_num = 1
-        while f'npc-{npc_num:03d}' in existing_ids:
-            npc_num += 1
-        npc_id = f'npc-{npc_num:03d}'
+        npc_id = _new_npc_id()
 
         npc = {
             'id': npc_id,
@@ -5156,7 +5182,6 @@ def api_mcp_create_npc():
         }
 
         living.append(npc)
-        binder['living'] = living
         _rotate_backup(save_path)
         _write_json(save_path, binder)
 
@@ -5182,7 +5207,7 @@ def api_mcp_update_npc(npc_id):
         return jsonify({'error': 'Save file not found'}), 503
 
     with _save_lock:
-        binder = _read_json(save_path, default={})
+        binder = _campaign_for_update(save_path)
         living = binder.get('living', [])
         dead = binder.get('dead', [])
         if isinstance(living, dict):
@@ -5316,7 +5341,7 @@ def api_mcp_add_relationship():
         return jsonify({'error': 'Save file not found'}), 503
 
     with _save_lock:
-        binder = _read_json(save_path, default={})
+        binder = _campaign_for_update(save_path)
         all_npcs = _all_npcs(binder)
         npc_ids = {n.get('id') for n in all_npcs}
         if source_id not in npc_ids:
@@ -5362,7 +5387,7 @@ def api_mcp_delete_relationship(rel_id):
         return jsonify({'error': 'Save file not found'}), 503
 
     with _save_lock:
-        binder = _read_json(save_path, default={})
+        binder = _campaign_for_update(save_path)
         rels = binder.get('relationships', [])
         before = len(rels)
         binder['relationships'] = [r for r in rels if r.get('id') != rel_id]
@@ -5443,7 +5468,7 @@ def api_mcp_add_event(npc_id):
         return jsonify({'error': 'Save file not found'}), 503
 
     with _save_lock:
-        binder = _read_json(save_path, default={})
+        binder = _campaign_for_update(save_path)
         npc = None
         for lst in [binder.get('living', []), binder.get('dead', [])]:
             for n in lst:
@@ -5537,7 +5562,7 @@ def api_mcp_update_event(npc_id, event_id):
     updatable = ('year', 'season', 'title', 'mechDesc', 'flavorText', 'userNotes')
 
     with _save_lock:
-        binder = _read_json(save_path, default={})
+        binder = _campaign_for_update(save_path)
         npc = None
         for lst in [binder.get('living', []), binder.get('dead', [])]:
             for n in lst:
@@ -5584,7 +5609,7 @@ def api_mcp_delete_event(npc_id, event_id):
         return jsonify({'error': 'Save file not found'}), 503
 
     with _save_lock:
-        binder = _read_json(save_path, default={})
+        binder = _campaign_for_update(save_path)
         npc = None
         for lst in [binder.get('living', []), binder.get('dead', [])]:
             for n in lst:
@@ -5642,7 +5667,7 @@ def api_mcp_add_chronicle(year):
     }
 
     with _save_lock:
-        binder = _read_json(save_path, default={})
+        binder = _campaign_for_update(save_path)
         chronicle = binder.setdefault('chronicle', {})
         year_key = str(year_int)
         chronicle.setdefault(year_key, []).append(entry)
@@ -5671,7 +5696,7 @@ def api_mcp_update_chronicle(year, entry_id):
         return jsonify({'error': 'Save file not found'}), 503
 
     with _save_lock:
-        binder = _read_json(save_path, default={})
+        binder = _campaign_for_update(save_path)
         chronicle = binder.get('chronicle', {})
         entries = chronicle.get(str(year_int), [])
 
@@ -5712,7 +5737,7 @@ def api_mcp_delete_chronicle(year, entry_id):
         return jsonify({'error': 'Save file not found'}), 503
 
     with _save_lock:
-        binder = _read_json(save_path, default={})
+        binder = _campaign_for_update(save_path)
         chronicle = binder.get('chronicle', {})
         year_key = str(year_int)
         entries = chronicle.get(year_key, [])
@@ -6214,7 +6239,7 @@ def _manor_mutation(key_raw: str, mutate):
     if not save_path or not save_path.exists():
         return jsonify({'error': 'Save file not found'}), 503
     with _save_lock:
-        binder = _read_json(save_path, default={})
+        binder = _campaign_for_update(save_path)
         key, m = _find_manor(binder, key_raw)
         if not m:
             return _manor_not_found(binder, key_raw)
@@ -6777,7 +6802,7 @@ def _npc_manor_mutation(key_raw, mutate):
     if not save_path or not save_path.exists():
         return jsonify({'error': 'Save file not found'}), 503
     with _save_lock:
-        binder = _read_json(save_path, default={})
+        binder = _campaign_for_update(save_path)
         nm = None
         if key_raw is not None:
             nm = _find_npc_manor(binder, key_raw)
@@ -7144,13 +7169,9 @@ def _locate_npc(binder: dict, npc_id: str):
     return None, None
 
 
-def _next_npc_id(binder: dict) -> str:
-    living, dead = _npc_lists(binder)
-    existing = {n.get('id') for n in living + dead if n.get('id')}
-    num = 1
-    while f'npc-{num:03d}' in existing:
-        num += 1
-    return f'npc-{num:03d}'
+def _new_npc_id() -> str:
+    # Reusing deleted numeric IDs could merge an old tab's edits into a new NPC.
+    return 'npc-' + str(uuid.uuid4())
 
 
 def _npc_brief(n: dict) -> dict:
@@ -7213,7 +7234,7 @@ def _winter_mutation(mutate):
     if not save_path or not save_path.exists():
         return jsonify({'error': 'Save file not found'}), 503
     with _save_lock:
-        binder = _read_json(save_path, default={})
+        binder = _campaign_for_update(save_path)
         try:
             status, payload = mutate(binder)
         except _ManorInputError as e:
@@ -7360,7 +7381,7 @@ def api_mcp_winter_birth():
             blessing = _text(c, 'blessing', 500)
             notes = '\n'.join(x for x in (f'✦ Blessing: {blessing}' if blessed and blessing else '', '⚔ Bastard' if bastard else '') if x)
             child = {
-                'id': _next_npc_id(binder), 'name': name, 'pronoun': pronoun, 'year_born': year,
+                'id': _new_npc_id(), 'name': name, 'pronoun': pronoun, 'year_born': year,
                 'household': mother.get('household') or '', 'role': 'Baby', 'status': 'Alive',
                 'blessed': blessed, 'fate_touched': False, 'notes': notes, 'glory': 'N/A',
             }
@@ -7401,7 +7422,7 @@ def api_mcp_winter_birth_tragedy():
         def dead_child():
             name = _text(d, 'child_name', 200) or f"Child of {mother.get('name')}"
             child = {
-                'id': _next_npc_id(binder), 'name': name, 'pronoun': 'she/her' if sex == 'girl' else 'he/him',
+                'id': _new_npc_id(), 'name': name, 'pronoun': 'she/her' if sex == 'girl' else 'he/him',
                 'year_born': year, 'year_died': year, 'household': mother.get('household') or '', 'role': '',
                 'status': 'Dead', 'blessed': False, 'fate_touched': False, 'notes': '† Died in childbirth', 'glory': 'N/A',
             }
@@ -7478,7 +7499,7 @@ def api_mcp_winter_marry():
             if not name:
                 raise _ManorInputError('new_spouse.name is required')
             spouse = {
-                'id': _next_npc_id(binder), 'name': name, 'pronoun': _text(new_sp, 'pronoun', 40) or 'she/her',
+                'id': _new_npc_id(), 'name': name, 'pronoun': _text(new_sp, 'pronoun', 40) or 'she/her',
                 'role': _text(new_sp, 'role', 100), 'year_born': _int(new_sp, 'year_born'),
                 'household': _text(new_sp, 'household', 100) or (npc.get('household') or ''),
                 'status': 'Alive', 'blessed': False, 'fate_touched': False, 'notes': _text(new_sp, 'notes', 2000),

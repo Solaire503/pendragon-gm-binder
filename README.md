@@ -75,6 +75,7 @@ css/style.css          All styles
 requirements.txt       Core Python dependencies
 tests/                 Focused Glory/renown regression tests
 js/
+  save-merge.js        Three-way campaign merge for GM saves
   store.js             Client state management (STORE global)
   components.js        Shared UI, NPC cards/editors, API wrapper, escaping
   app.js               App init, tab switching, polling
@@ -109,16 +110,24 @@ js/
     patch-notes.js     In-app feature guide and changelog
 ```
 
+## Campaign saves
+
+Run one Binder server process per campaign. Its write lock covers GM snapshots, player changes, succession, submission approval, battle commits, NPC cleanup and MCP updates. Each GM load returns an `X-Binder-Revision` header derived from the selected file and its contents. The browser sends that revision with each full save. The server checks it inside the write lock and returns the latest snapshot on a conflict. The browser merges independent edits by ID, asks the GM about competing edits and retries against the updated revision.
+
+Before upgrading, save or export any pending GM edits. Reload old tabs after upgrading. Older clients lack the required revision and their full saves will receive HTTP 428. If review is paused, use **Retry save** in the same tab. Export JSON before closing the tab to keep a separate copy. Same-tab reload recovery depends on available session storage.
+
 ## Validation & Status
 
-Focused Glory/renown regression checks run with:
+Run the regression checks from the project root.
+
 
 ```bash
 node tests/glory.test.cjs
+node tests/save-sync.test.cjs
 .venv/bin/python -m unittest discover -s tests
 ```
 
-The Python tests use a temporary server copy and temporary campaign data. They do not read or modify the live save. These checks cover Glory display/input handling, solo awards, MCP API persistence and validation, the MCP manor ledger maths (replayed against real recorded years), and the MCP winter/solo roll and confirm endpoints (which need node for the roll bridge); they are not a comprehensive application test suite. Other changes rely on syntax checks, targeted API checks, and browser verification. There is no CI configured in this repository.
+The Python tests use a temporary server copy and temporary campaign data. They do not read or modify the live save. These checks cover concurrent saves, NPC conflicts, failed writes, Glory display/input handling, solo awards, MCP API persistence and validation, the MCP manor ledger maths (replayed against real recorded years), and the MCP winter/solo roll and confirm endpoints (which need node for the roll bridge); they are not a comprehensive application test suite. Other changes rely on syntax checks, targeted API checks, and browser verification. There is no CI configured in this repository.
 
 This is an active personal project, not a supported product. App versions and changes are recorded in the in-app patch notes. Issues and PRs from curious Pendragon GMs are welcome, but response times will reflect the reality that this is a hobby project maintained by one person between sessions.
 

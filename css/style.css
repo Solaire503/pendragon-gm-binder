@@ -4070,3 +4070,25 @@ input:focus, textarea:focus, select:focus {
   letter-spacing: 0.2em;
 }
 .ornament-divider-sm::before { content: '· · ·'; }
+
+/* GM save conflicts */
+.save-conflict {
+  width: min(94vw, 960px);
+  max-height: 90vh;
+  color: var(--oak, #402819);
+  background: var(--parchment, #fff7e5);
+  border: 2px solid currentColor;
+  border-radius: 8px;
+  padding: 1.4rem;
+  overflow-wrap: anywhere;
+}
+.save-conflict::backdrop { background: #20140799; }
+.save-conflict .save-choices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; }
+.save-conflict pre { background: #ffffff80; padding: .6rem; white-space: pre-wrap; max-height: 48vh; overflow: auto; }
+.save-conflict form { display: flex; flex-wrap: wrap; justify-content: end; gap: .6rem; }
+.save-conflict button { cursor: pointer; font: inherit; padding: .5rem .8rem; }
+#retrySave[hidden] { display: none; }
+@media (max-width: 640px) {
+  .save-conflict .save-choices { grid-template-columns: 1fr; }
+  .save-conflict pre { max-height: 16vh; }
+}
