@@ -414,6 +414,17 @@ const FEATURES = [
 // Each entry: { version, date, sections: [{ heading, items:[] }] }
 const PATCH_NOTES = [
   {
+    version: '3.20.2',
+    date: '2026-12-31',
+    sections: [{
+      heading: 'Backups and file recovery',
+      items: [
+        'Nightly backups follow the campaign selected in the Binder. The backup job checks the archive and its uploaded copy before retiring old backups.',
+        'If the Binder cannot read an existing file for notes, horses, pins or other player records, it leaves the file intact for recovery.',
+      ],
+    }],
+  },
+  {
     version: '3.20.1',
     date: '2026-12-31',
     sections: [{

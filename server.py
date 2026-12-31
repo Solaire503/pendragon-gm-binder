@@ -46,7 +46,7 @@ log = logging.getLogger('pendragon')
 
 # ── PATHS ────────────────────────────────────────────────────────────────────
 
-APP_VERSION  = '3.20.1'  # keep in sync with js/app.js
+APP_VERSION  = '3.20.2'  # keep in sync with js/app.js
 BASE_DIR     = Path(__file__).parent.resolve()
 CONFIG_FILE  = BASE_DIR / 'config.json'
 SECRETS_FILE = BASE_DIR / 'secrets.env'
@@ -373,19 +373,49 @@ def _atomic_write(path: Path, text: str) -> None:
     tmp.write_text(text, encoding='utf-8')
     os.replace(str(tmp), str(path))
 
+class StoredDataError(Exception):
+    """An existing file needs recovery before the next update."""
+
+
+@app.errorhandler(StoredDataError)
+def _storage_error(error):
+    return jsonify(error=str(error)), 500
+
+
 def _read_json(path: Path, default=None):
-    """Read and parse a JSON file. Returns ``default`` on missing file or parse error.
-    Callers that need strict error handling should still use ``json.loads`` directly."""
-    if not path.exists():
-        return default
+    """Only a missing file may use the initial value."""
     try:
-        return json.loads(path.read_text(encoding='utf-8'))
-    except Exception as e:
-        log.warning('JSON read failed for %s: %s', path.name, e)
-        return default
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            if path.is_symlink():
+                raise
+            return default
+        if isinstance(default, list):
+            kind = str if path.name == 'pins.json' else dict
+            if not isinstance(data, list) or not all(isinstance(row, kind) for row in data):
+                raise ValueError('Invalid list or entry')
+        elif isinstance(default, dict):
+            if not isinstance(data, dict):
+                raise ValueError('Expected an object')
+            if path.name == 'notes.json':
+                impressions = data.get('impressions', {})
+                if (not all(isinstance(data.get(k, ''), str) for k in ('general', 'manor_notes'))
+                        or not isinstance(impressions, dict)
+                        or not all(isinstance(v, str) for v in impressions.values())):
+                    raise ValueError('Invalid notes')
+        return data
+    except (OSError, ValueError, RecursionError) as exc:
+        log.error('Cannot read %s (%s)', path.name, type(exc).__name__)
+        raise StoredDataError(f'Cannot read {path.name}. Original file left intact.') from exc
+
 
 def _write_json(path: Path, data, indent: int = 2) -> None:
-    """Serialize data to JSON and write atomically. Creates parent dirs as needed."""
+    """Check secondary files even when a client replaces the entire contents."""
+    if isinstance(data, list):
+        _read_json(path, default=[])
+    elif path == CONFIG_FILE or path.is_relative_to(PLAYER_DATA_DIR):
+        _read_json(path, default={})
     path.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write(path, json.dumps(data, indent=indent, ensure_ascii=False))
 
@@ -419,7 +449,8 @@ def _read_horses(username: str) -> list:
     return _read_json(PLAYER_DATA_DIR / username / 'horses.json', default=[]) or []
 
 def _write_horses(username: str, horses: list) -> None:
-    _write_json(PLAYER_DATA_DIR / username / 'horses.json', horses)
+    with _player_lock(username):
+        _write_json(PLAYER_DATA_DIR / username / 'horses.json', horses)
 
 def needs_setup() -> bool:
     """True if any user account has no password set yet."""
@@ -2231,14 +2262,9 @@ def api_assign_task_to_gm():
 
 # ── NOTES ─────────────────────────────────────────────────────────────────────
 
-_NOTES_DEFAULTS = {'general': '', 'manor_notes': '', 'impressions': {}}
-
-
 def _read_notes(username: str) -> dict:
     """Returns notes dict with defaults if missing."""
-    data = _read_json(PLAYER_DATA_DIR / username / 'notes.json', default=None)
-    if not isinstance(data, dict):
-        return dict(_NOTES_DEFAULTS)
+    data = _read_json(PLAYER_DATA_DIR / username / 'notes.json', default={})
     return {
         'general':     data.get('general', ''),
         'manor_notes': data.get('manor_notes', ''),
@@ -4046,6 +4072,14 @@ def _read_notifications(username: str) -> list:
 
 def _push_notification(username: str, notif_type: str, text: str, link: str = '') -> None:
     """Append a notification to player_data/{username}/notifications.json. Cap at 50."""
+    try:
+        _append_notification(username, notif_type, text, link)
+    except (StoredDataError, OSError) as exc:
+        # The originating action has already succeeded. Avoid duplicate retries.
+        log.error('Notification skipped (%s)', type(exc).__name__)
+
+
+def _append_notification(username, notif_type, text, link):
     import secrets as _secrets
     with _player_lock(username):
         notifs = _read_notifications(username)

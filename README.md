@@ -148,3 +148,11 @@ This project was built with heavy AI assistance through Claude Code, with ongoin
 ## License
 
 MIT. See [LICENSE](LICENSE) for details.
+
+### Nightly backups and recovery
+
+The production cron entry runs `~/backup-binder.sh` at 03:00 UTC. Install the wrapper from the repository with `install -m 750 scripts/backup-binder.sh ~/backup-binder.sh`. It calls `~/pendragon/scripts/backup_binder.py` and logs to `~/backup-binder.log`. The archive contains secrets. Keep it private.
+
+This job expects the configured campaign under the account home, config, users, Binder and Caliburn credentials, battle state, arcs, session prep and the player data directory. Submissions, comments and broadcast tasks may be absent. The job verifies each archived file, copies the archive to `gdrive:pendragon-backups` and checks the remote copy before pruning dated Binder archives older than 30 days. Check the log for failures. A damaged input can stop the nightly job.
+
+For recovery, download a known good archive and extract it into an empty private directory. Paths are relative to the account home. Check the selected campaign against `pendragon/config.json` and adjust absolute paths if moving hosts. Stop affected services and preserve the current files before replacing anything. Restore matching campaign and battle files together. Restart services and verify the Binder before resuming edits. Run `python3 -m unittest tests.test_backup` for an isolated restore drill with invented records.
