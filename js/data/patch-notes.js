@@ -420,6 +420,7 @@ const PATCH_NOTES = [
       heading: 'Household access and page placement',
       items: [
         'Players see their own manor details and the latest summary for each other manor. Observers see summaries only. Changing an account’s role or household requires signing in again.',
+        'Players can see skills, passions and stats for their own household. Observers see public character cards only.',
         'Private, hidden and GM-only Chronicle entries stay out of the player and Discord views.',
         'The dashboard, roster and character card now agree on page placement for children aged 7–13. Placing a page waits for confirmation and leaves family links alone.',
         'An unchanged player refresh skips the campaign download. A failed initial load asks you to retry instead of opening a previous user’s cached campaign.',
@@ -459,6 +460,7 @@ const PATCH_NOTES = [
       items: [
         'The dashboard draws a tale from the Binder. Follow its links to the source or choose Another tale to browse more history.',
         'Past Battles lists recorded engagements newest first. Select one to open and highlight its entry in the Chronicle.',
+        'The Binder connector can clear an incorrect year of death. Leaving the field out keeps the recorded year unchanged.',
       ],
     }],
   },

@@ -4,12 +4,12 @@ A web-based campaign management tool for a Pendragon 6th Edition tabletop RPG. S
 
 ## Tech Stack
 
-- **Backend:** Python 3.12, Flask 3.1.0, single-file `server.py` (3,780 lines)
+- **Backend:** Python 3.12, Flask 3.1.0, single-file `server.py`
 - **Frontend:** Vanilla JS (no frameworks, no build step), single `index.html` entry point
 - **Storage:** JSON files on disk — no database
-- **CSS:** Single `css/style.css` (91 KB)
+- **CSS:** Single `css/style.css`
 - **Auth:** Werkzeug bcrypt, session-based, roles: GM / Player / Observer
-- **Dependencies:** `requirements.txt` — Flask, Werkzeug, bcrypt (that's it)
+- **Dependencies:** `requirements.txt` — Flask, Werkzeug, bcrypt and anthropic
 
 ## Running Locally
 
@@ -28,12 +28,14 @@ Production runs as `pendragon.service` (systemd). Restart: `sudo systemctl resta
 pendragon/
   server.py                  Flask backend (all routes, auth, file I/O)
   index.html                 SPA entry point
-  sw.js                      Service worker (offline fallback, cache v17)
+  sw.js                      Service worker (offline fallback, cache v53)
   config.json                Save file path config
   requirements.txt           Python deps
   css/style.css              All styles
   js/
-    store.js                 Client state management (STORE global)
+    save-merge.js            Three-way GM save merge and conflict choices
+    store.js                 Client state, revision checks and player refresh
+    tidings.js               Dashboard tales drawn from existing records
     components.js            Shared UI (Modal, CardPopup, API helper, esc())
     app.js                   App init, tab switching, polling bootstrap
     at-mention.js            @mention autocomplete in text fields
@@ -52,7 +54,7 @@ pendragon/
     tabs/
       dashboard.js           Player/GM dashboard
       roster.js              NPC roster grid
-      manors.js              Manor management (3,122 lines, largest)
+      manors.js              Manor management
       families.js            Family/household view
       tree.js                Canvas-based family tree
       winter.js              Winter phase mechanics
@@ -61,22 +63,16 @@ pendragon/
       chronicle.js           Year-by-year campaign chronicle
       journal.js             Player journal
   player_data/{username}/    Per-player: horses.json, pins.json, notes.json, notifications.json, tasks.json
-  backups/                   Rolling last-5 saves
+  battle-state.json          Active battle and archive
+  scripts/backup-binder.sh   Nightly wrapper installed in the account home
+  scripts/backup_binder.py   Build and verify a home-relative archive
+  backups/                   Rolling last-5 saves and private recovery snapshots
   planning/                  Design docs (gitignored)
 ```
 
 ## Script Load Order (matters)
 
-Scripts load in `index.html` in this exact order — later scripts depend on earlier ones:
-
-```
-seed-npcs → seed-manors → patch-notes →
-store → at-mention → statblock-templates → components →
-dashboard → roster → manors → families → tree → winter →
-solos → mausoleum → chronicle → npc-manors → battle →
-pins → event-staging → tasks → notifications → notes → comments → journal →
-arcs → prep → multiplayer → app
-```
+Use `index.html` as the source of truth. Load `save-merge.js` before `store.js`, `tidings.js` before the dashboard and `app.js` last. Only the GM receives the two seed scripts.
 
 ## Key Globals
 
@@ -94,7 +90,8 @@ arcs → prep → multiplayer → app
 
 - `_read_json(path)` / `_write_json(path, data)` — use instead of raw json.loads/Path.read_text
 - `_atomic_write(path, content)` — safe file writes with temp + rename
-- `_safe_npc(npc, is_gm)` — strips GM-only fields for player/bot responses (intentionally keeps `notes`)
+- `_player_campaign` and `_player_npc` control player and observer visibility. Keep the NPC PATCH response scoped too. The README documents the role matrix.
+- `_safe_npc` shapes bot and MCP replies. Public notes remain visible. GM notes require GM access.
 - `_serialize_comment(c, is_gm)` — always use when returning comment data from any endpoint
 - `_csrf_check()` — call on all state-changing routes
 
@@ -120,14 +117,14 @@ arcs → prep → multiplayer → app
 
 ## Data Model
 
-- **Main save:** `binder-save.json` — NPCs in `living` (list) and `dead` (list), NOT an `npcs` dict
+- **Main save:** `config.json` selects the campaign via `saveFile` (currently `binder-save.json`) — NPCs in `living` (list) and `dead` (list), NOT an `npcs` dict
 - **Chronicle:** `STORE.chronicle` is singular; values are flat arrays, not objects with `.events`
 - **NPC Glory:** `glory` is a nonnegative integer (including zero), `"N/A"`, or a category name: Non-knight, Unproven, Veteran, Respected, Notable, Renowned, Illustrious, Extraordinary, Legendary. Use `npcGloryText(npc)` for display and `npcGloryMode(npc.glory)` before arithmetic. Categories never imply an exact score. Battle awards remain numeric.
 - **NPC fields:** `pronoun` (singular), `year_born` (not birth_year)
 - **IDs:** Chronicle/solo IDs use `crypto.randomUUID()`, not `Date.now()`. Vassal IDs use `Date.now() + random suffix`
 - **Manor DV:** Total DV = `m.dvBase` (manual) + sum of `improvement.dvMod` — not a single stored field
 - **Manor Treasury:** Comes from latest history entry (`m.history[last].treasury`), NOT a direct field on the manor
-- **NPC Training fields:** `page_type` (Page/Oblate/Druidic Initiate), `page_placed` (year), `page_court` (location), `training_path` (Squire/Steward/Clergy/Druid), `training_where`/`training_npc_id`, `came_of_age` (year)
+- **NPC Training fields:** `page_type` (Page/Oblate/Druidic Initiate), `page_placed` (flag), `page_court` (location), `training_path` (Squire/Steward/Clergy/Druid), `training_where`/`training_npc_id`, `came_of_age` (flag)
 - **Training path locks:** Oblate → Clergy only, Druidic Initiate → Druid only, Page → Squire/Steward/Clergy
 - **Record Year persistence:** In-progress recording saved to `localStorage('pendragon_record_year')` with `_recordingKey` tracking which manor is recording
 - **Players poll** `/api/player-load`; **GM polls** `/api/load` — never merge these
@@ -157,11 +154,15 @@ arcs → prep → multiplayer → app
 - **Remote:** https://github.com/Solaire503/pendragon-gm-binder (private)
 - **Gitignored:** secrets.env, users.json, binder-save.json, player_data/, backups/, planning/, .claude/
 - **Deploy:** push to main, then `sudo systemctl restart pendragon.service` on the server
-- **Backups:** Nightly 3 AM cron → tar → rclone to Google Drive (30-day retention)
+- The 03:00 UTC cron runs `~/backup-binder.sh`. Verify the configured save and uploaded archive before pruning dated backups older than 30 days. See README for restore instructions.
+- Run one Binder process per campaign. GM saves require the revision from `/api/load`. Player polling uses a separate account-specific ETag. Never use a player response as a full GM snapshot.
+- After a restart, verify the running version through `/api/bot/status`. Refresh existing tabs. Update the release entries in `js/data/patch-notes.js` and check that `/api/bot/patch-notes` reads them.
 
 ## Project Tracker (storybloq)
 
 Battle Records work is tracked in storybloq (MCP). At session start, run `storybloq_status` + `storybloq_handover_latest` for current state. When you complete a ticket's work, mark it complete with `storybloq_ticket_update` and leave a handover before ending the session — a stale tracker is worse than none.
+
+The tracker lives in `~/.story`. When the MCP tools are unavailable, run `storybloq status` and `storybloq handover latest` from the account home.
 
 ## Testing
 
@@ -169,7 +170,8 @@ Focused regression checks: `node tests/glory.test.cjs` and `.venv/bin/python -m 
 - `python3 -m py_compile server.py` — syntax check backend
 - `node -c <file.js>` — syntax check frontend files
 - `curl` against running server for API endpoints
-- Browser testing for UI changes (Steve does this)
+- Run `node --test tests/*.test.cjs` and `mcp-venv/bin/python -m unittest tests.test_mcp_year_died` for the other suites.
+- Run `node tests/browser-review.cjs` for isolated Chromium coverage of player refresh, placement and GM save conflicts. See README for browser dependencies. Use invented records for write tests.
 
 ## Caliburn Discord Bot
 
