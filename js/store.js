@@ -51,6 +51,11 @@ const STORE = {
     if (npc.status === 'Dead' && typeof npc.year_died === 'number') return npc.year_died - npc.year_born;
     return typeof yr === 'number' ? yr - npc.year_born : null;
   },
+  needsPagePlacement(npc) {
+    const age = this.npcAge(npc);
+    return age >= 7 && age < 14 && npc.status !== 'Dead' && !npc.came_of_age && !npc.page_placed &&
+      ['baby', 'child', 'infant', ''].includes((npc.role || '').toLowerCase());
+  },
   living:        [],
   dead:          [],
   households:    [],
@@ -190,6 +195,8 @@ const STORE = {
   },
 
   _save() {
+    // Accounts in one browser profile share this origin’s offline cache.
+    if (window.__USER__?.role !== 'gm') return;
     try {
       localStorage.setItem(LS.LIVING,        JSON.stringify(this.living));
       localStorage.setItem(LS.DEAD,          JSON.stringify(this.dead));
@@ -952,7 +959,7 @@ const STORE = {
       // The file may be from an older version — this ensures migrations
       // apply even when the file is the source of truth (not localStorage).
       const fileVer = parseInt(data.version, 10) || 0;
-      try { localStorage.setItem(LS.VERSION, String(DATA_VERSION)); }
+      try { if (window.__USER__?.role === 'gm') localStorage.setItem(LS.VERSION, String(DATA_VERSION)); }
       catch (error) { console.warn('Could not cache version', error); }
       this._save();
       if (fileVer < DATA_VERSION) this._migrate(fileVer);
@@ -994,6 +1001,14 @@ const STORE = {
     clearTimeout(this._syncTimer);
     if (this._paused) return;
     this._syncTimer = setTimeout(() => this.syncToFile(), 3000);
+  },
+
+  // An acknowledged player PATCH can overtake an older background request.
+  applyPlayerNpc(id, fields) {
+    this._generation++;
+    this._lastLoadedText = null;
+    const npc = this.getNpc(id);
+    if (npc) Object.assign(npc, fields);
   },
 
   _generation: 0,
@@ -1107,28 +1122,24 @@ const STORE = {
     } catch (error) { console.warn('Could not restore draft', error); return false; }
   },
 
-  // Check server config and load save file.
+  // Each load endpoint also reports missing configuration or files.
   // Returns: 'loaded' | 'no_config' | 'file_missing' | 'offline'
-  async loadFromFile() {
+  async loadFromFile(stillSafe = () => true) {
     if (this._dirty || this._saving) return 'pending';
     const generation = this._generation;
     const requestId = this._loadId = (this._loadId || 0) + 1;
     try {
-      const cfgRes = await fetch('/api/config');
-      if (!cfgRes.ok) return 'offline';
-      const cfg = await cfgRes.json();
-
-      if (!cfg.configured) return 'no_config';
-      if (!cfg.exists)     return 'file_missing';
-
-      // Players use the scoped endpoint; GM uses the full endpoint
-      const loadUrl = (window.__USER__?.role === 'gm') ? '/api/load' : '/api/player-load';
-      const res = await fetch(loadUrl);
+      const gm = window.__USER__?.role === 'gm';
+      const headers = {};
+      if (!gm && this._playerTag && this._lastLoadedText) headers['If-None-Match'] = this._playerTag;
+      const res = await fetch(gm ? '/api/load' : '/api/player-load', {headers, cache: 'no-store'});
+      if (!gm && res.status === 304 && headers['If-None-Match']) return 'unchanged';
       if (!res.ok) return 'offline';
 
       const text = await res.text();
-      if (this._dirty || this._saving || generation !== this._generation || requestId !== this._loadId) return 'pending';
+      if (this._dirty || this._saving || generation !== this._generation || requestId !== this._loadId || !stillSafe()) return 'pending';
       const revision = res.headers.get('X-Binder-Revision');
+      const playerTag = gm ? null : res.headers.get('ETag');
       // If server returned a status object rather than save data
       try {
         const maybe = JSON.parse(text);
@@ -1138,12 +1149,14 @@ const STORE = {
       // Identical to the last poll — skip the import so callers don't
       // tear down and re-render the page for data that hasn't changed.
       if (text === this._lastLoadedText && revision === this._revision) {
+        this._playerTag = playerTag;
         if (!this._dirty) FileSync.setStatus('saved');
         return 'unchanged';
       }
 
       const ok = this.importJSON(text);
       if (ok === true) {
+        this._playerTag = playerTag;
         this._lastLoadedText = text;
         this._revision = revision;
         this._baseText = revision ? text : null;

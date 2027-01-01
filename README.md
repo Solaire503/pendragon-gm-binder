@@ -116,6 +116,21 @@ Run one Binder server process per campaign. Its write lock covers GM snapshots, 
 
 Before upgrading, save or export any pending GM edits. Reload old tabs after upgrading. Older clients lack the required revision and their full saves will receive HTTP 428. If review is paused, use **Retry save** in the same tab. Export JSON before closing the tab to keep a separate copy. Same-tab reload recovery depends on available session storage.
 
+## Player visibility and refresh
+
+| Account | NPC records | Manor records |
+| --- | --- | --- |
+| GM | Full campaign including GM notes, templates and winter fields | All ledgers |
+| Player in the NPC’s household | Public card plus skills, passions and stats. Can edit name, pronoun, skills, passions, stats and training fields | Own manor details and history |
+| Player outside the household or unassigned | Public card only | Latest summaries |
+| Observer, even with a household assigned | Public card only, read-only | Latest summaries |
+
+The public card includes name, age, status, public notes, Glory, role, training, household, family links and published life events. Manor summaries include knight, treasury, harvest, conflict and year. Public Chronicle text is visible to players and Discord. Use GM notes for secrets. Changing an account’s role or household invalidates its current session. Keep GM and player sessions in separate browser profiles because the GM’s local recovery data stays on that device.
+
+Player refreshes use a private ETag for the signed-in account and selected campaign. Unchanged requests return HTTP 304 without reading the campaign body. An initial player load requires a working server. The browser never opens the GM offline cache for a player.
+
+Run `.venv/bin/python -m unittest tests.test_player_views` for the access checks. For browser coverage, run `node tests/browser-review.cjs` from the repository root with `playwright-core@1.66.1` and `@sparticuz/chromium@158.0.1` available to Node. This exercises the page placement and save review dialogs in headless Chromium against temporary Flask data. It requires no running Binder.
+
 ## Battle recovery
 
 The active battle and archive share one atomic file, `battle-state.json`. Use a single server process. The server caches the parsed file and reuses the archive serialization until the archive changes. Every accepted change still writes the file. Keep the battle file with the campaign when restoring backups.

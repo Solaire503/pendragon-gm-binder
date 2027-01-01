@@ -414,6 +414,19 @@ const FEATURES = [
 // Each entry: { version, date, sections: [{ heading, items:[] }] }
 const PATCH_NOTES = [
   {
+    version: '3.20.3',
+    date: '2027-01-01',
+    sections: [{
+      heading: 'Household access and page placement',
+      items: [
+        'Players see their own manor details and the latest summary for each other manor. Observers see summaries only. Changing an account’s role or household requires signing in again.',
+        'Private, hidden and GM-only Chronicle entries stay out of the player and Discord views.',
+        'The dashboard, roster and character card now agree on page placement for children aged 7–13. Placing a page waits for confirmation and leaves family links alone.',
+        'An unchanged player refresh skips the campaign download. A failed initial load asks you to retry instead of opening a previous user’s cached campaign.',
+      ],
+    }],
+  },
+  {
     version: '3.20.2',
     date: '2026-12-31',
     sections: [{

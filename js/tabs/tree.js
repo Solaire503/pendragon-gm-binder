@@ -28,7 +28,8 @@ const TabTree = {
   // True if the current user may edit this tree (GM always can; players only for their own household).
   _canEdit() {
     if (isGM()) return true;
-    const playerHH = APP.currentUser?.household;
+    if (APP.currentUser?.role !== 'player') return false;
+    const playerHH = APP.currentUser.household;
     return !!(playerHH && this._household &&
               playerHH.toLowerCase() === this._household.toLowerCase());
   },

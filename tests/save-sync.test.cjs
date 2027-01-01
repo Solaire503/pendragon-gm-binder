@@ -164,3 +164,31 @@ test('a missing revision keeps the draft and sends no write', async () => {
   assert.equal(S._dirty, true);
   assert.equal(S.living[0].name, 'Unsaved');
 });
+
+test('player refresh waits for active forms and cannot undo a completed PATCH', async () => {
+  const {S, context} = setup();
+  context.window.__USER__.role = 'player';
+  context.fetch = async () => response(snapshot({name:'Remote'}), '');
+  assert.equal(await S.loadFromFile(() => false), 'pending');
+  assert.equal(S.getNpc('a').name, 'Bran');
+  context.fetch = async () => {
+    S.applyPlayerNpc('a', {role:'Page'});
+    return response(snapshot({role:'Child'}), '');
+  };
+  assert.equal(await S.loadFromFile(), 'pending');
+  assert.equal(S.getNpc('a').role, 'Page');
+  assert.equal(S._dirty, false);
+});
+
+test('dashboard, roster and cards share page placement ages', () => {
+  const {S} = setup();
+  for (const role of ['Child','Baby','Infant','']) {
+    const ready = (age, extra) => S.needsPagePlacement({role, year_born:S.year-age, ...extra});
+    assert.equal(ready(6), false);
+    assert.equal(ready(7), true);
+    assert.equal(ready(13), true);
+    assert.equal(ready(14), false);
+    assert.equal(ready(8, {page_placed:true}), false);
+    assert.equal(ready(8, {status:'Dead'}), false);
+  }
+});

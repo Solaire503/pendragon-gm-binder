@@ -251,8 +251,7 @@ const TabRoster = {
     if (!npc.year_born || npc.came_of_age) return null;
     const age  = STORE.year - npc.year_born;
     const role = (npc.role || '').toLowerCase();
-    const unplacedRoles = ['baby', 'infant', ''];
-    if (age >= 7  && age < 14 && unplacedRoles.includes(role) && !npc.page_placed) return 'page';
+    if (STORE.needsPagePlacement(npc)) return 'page';
     if (age >= 14 && ['page','oblate','druidic initiate'].includes(role))    return 'training';
     if (age >= 21 && role === 'squire')                                      return 'adult';
     if (age >= 18 && ['steward','priest','druid'].includes(role))            return 'adult';

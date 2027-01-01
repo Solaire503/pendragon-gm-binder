@@ -48,8 +48,8 @@ const TabManors = {
     if (!panel) return;
 
     const user = window.__USER__;
-    if (user && user.role === 'player') {
-      this._renderPlayerView(panel, user.household);
+    if (user && user.role !== 'gm') {
+      this._renderPlayerView(panel, user.role === 'player' ? user.household : null);
       return;
     }
 

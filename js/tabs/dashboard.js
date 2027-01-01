@@ -60,7 +60,7 @@ const TabDashboard = {
 
       // Age transitions
       if (age !== null) {
-        if ((n.role === 'Baby' || n.role === 'Child') && age >= 7 && !n.page_placed)
+        if (STORE.needsPagePlacement(n))
           ageFlags.push({ n, label: `${esc(n.name)}${hh} — age ${age}, ready for page placement` });
         if (n.role === 'Page' && age >= 14)
           ageFlags.push({ n, label: `${esc(n.name)}${hh} — age ${age}, ready for training` });
@@ -460,7 +460,7 @@ const TabDashboard = {
 
     members.forEach(n => {
       const age = n.year_born ? year - n.year_born : null;
-      if ((n.role === 'Baby' || n.role === 'Child') && age !== null && age >= 7 && !n.page_placed)
+      if (STORE.needsPagePlacement(n))
         attentionItems.push({ icon:'🧒', text:`${esc(n.name)} is ${age} — old enough to begin page training`, urgent:false });
       if (n.role === 'Page'   && age !== null && age >= 15)
         attentionItems.push({ icon:'⚔', text:`${esc(n.name)} is ${age} — old enough to become a Squire`, urgent:false });

@@ -2,7 +2,7 @@
    APP.JS — Init, routing, global wiring
 ══════════════════════════════════════════════════════════════ */
 
-const APP_VERSION = '3.20.2';
+const APP_VERSION = '3.20.3';
 
 
 // ── FILE SYNC STATUS INDICATOR ────────────────────────────────
@@ -76,6 +76,12 @@ const APP = {
     // Try loading from configured save file
     const loadResult = STORE.restoreDraft() ? 'loaded' : await STORE.loadFromFile();
 
+    if (!isGM() && loadResult !== 'loaded') {
+      // Never fall back to a previous GM or household's localStorage.
+      const main = document.getElementById('app');
+      main.textContent = 'Unable to load your Binder view. Refresh to retry or sign in again.';
+      return;
+    }
     if (loadResult === 'loaded') {
       // Great — data loaded from file, proceed normally
 
@@ -290,7 +296,7 @@ const APP = {
 
     // AI key button — reflect saved key state on load
     const aiKeyBtn = document.getElementById('btnApiKey');
-    if (aiKeyBtn) {
+    if (isGM() && aiKeyBtn) {
       aiKeyBtn.addEventListener('click', () => { this.showApiKeySettings(); });
       fetch('/api/config').then(r => r.json()).then(cfg => {
         if (cfg.hasApiKey) aiKeyBtn.classList.add('key-set');
@@ -368,7 +374,7 @@ const APP = {
       // signal says the user has unsaved or in-flight work — the next
       // tick will try again.
       if (!this._playerRefreshIsSafe()) return;
-      const result = await STORE.loadFromFile();
+      const result = await STORE.loadFromFile(() => !document.hidden && this._playerRefreshIsSafe());
       if (result === 'loaded') this.refreshCurrentTab();
     }, 30 * 1000);
   },

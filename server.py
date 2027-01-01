@@ -46,7 +46,7 @@ log = logging.getLogger('pendragon')
 
 # ── PATHS ────────────────────────────────────────────────────────────────────
 
-APP_VERSION  = '3.20.2'  # keep in sync with js/app.js
+APP_VERSION  = '3.20.3'  # keep in sync with js/app.js
 BASE_DIR     = Path(__file__).parent.resolve()
 CONFIG_FILE  = BASE_DIR / 'config.json'
 SECRETS_FILE = BASE_DIR / 'secrets.env'
@@ -256,7 +256,9 @@ def _session_valid():
     user = get_user(session['username'])
     if not user:
         return False
-    if session.get('nonce') != user.get('session_nonce', ''):
+    if (session.get('nonce') != user.get('session_nonce', '')
+            or session.get('role') != user.get('role')
+            or session.get('household') != user.get('household')):
         session.clear()
         return False
     return True
@@ -1012,6 +1014,8 @@ def index():
         'role':     session['role'],
         'household': session.get('household'),
     })
+    if session['role'] != 'gm':
+        html = re.sub(r'<script src="js/data/seed-[^"]+"></script>', '', html)
     # Inject user identity + apply CSS role class before any body content renders
     early_script = (
         f'<script>window.__USER__={user_data};'
@@ -1026,12 +1030,15 @@ def index():
         lambda m: f'{m.group(1)}="{m.group(2)}?v={APP_VERSION}"',
         html,
     )
-    return html
+    return html, {'Cache-Control': 'private, no-store'}
 
 
 @app.route('/<path:filename>')
 @login_required
 def static_files(filename):
+    seed = Path(filename).name in ('seed-npcs.js', 'seed-manors.js')
+    if seed and session.get('role') != 'gm':
+        return jsonify(error='Forbidden'), 403
     # Block sensitive files from ever being served.
     # Check every path component, not just the first, so that
     # e.g. "backups/secrets.env" is caught as well as "secrets.env".
@@ -1054,7 +1061,10 @@ def static_files(filename):
     # Block the backups directory entirely — contains full campaign save history.
     if parts and parts[0] == 'backups':
         return jsonify({'error': 'Forbidden'}), 403
-    return send_from_directory(str(BASE_DIR), filename)
+    response = send_from_directory(str(BASE_DIR), filename)
+    if seed:
+        response.headers['Cache-Control'] = 'private, no-store'
+    return response
 
 # ── ROUTES: API ───────────────────────────────────────────────────────────────
 
@@ -1132,6 +1142,8 @@ def api_keep_alive():
 def api_get_config():
     cfg  = load_config()
     path = cfg.get('saveFile')
+    if session.get('role') != 'gm':
+        return jsonify(configured=bool(path), exists=bool(path and Path(path).exists()))
     return jsonify({
         'saveFile':   os.path.basename(path) if path else '',
         'exists':     Path(path).exists() if path else False,
@@ -1227,50 +1239,85 @@ def api_load():
         return jsonify({'error': str(e)}), 500
 
 
+def _published(record):
+    return not any(record.get(flag) for flag in ('private', 'hidden', 'gmOnly'))
+
+
+_PLAYER_FIELDS = set("""
+    id name status role household manor age year_born year_died pronoun glory faction
+    notes eligibility dowry blessed blessed_note fate_touched round_table retired
+    out_of_story out_of_story_note page_type page_court page_placed training_path
+    training_where training_npc_id came_of_age treeX treeY soloEvents
+""".split())
+
+
+def _player_npc(npc, household):
+    fields = _PLAYER_FIELDS
+    if household and (npc.get('household') or '').lower() == household:
+        fields = fields | {'skills', 'stats', 'passions'}
+    result = {k: v for k, v in npc.items() if k in fields}
+    if 'soloEvents' in result:
+        result['soloEvents'] = [e for e in result['soloEvents'] or [] if _published(e)]
+    return result
+
+
+def _visible_relationship(row, ids):
+    return _published(row) and row.get('sourceId') in ids and row.get('targetId') in ids
+
+
+def _player_campaign(binder, household):
+    # Only the projected campaign goes to the client. Keep extensions GM-only.
+    view = {key: binder[key] for key in ('version', 'year', 'households', 'relationships',
+            'treePos', 'treeLock', 'chronicle', 'npcManors', 'manors') if key in binder}
+    for key in ('living', 'dead'):
+        view[key] = [_player_npc(n, household) for n in binder[key] if _published(n)]
+    ids = {n['id'] for n in view['living'] + view['dead']}
+    view['relationships'] = [r for r in binder.get('relationships', []) if _visible_relationship(r, ids)]
+    for key, manor in view.get('manors', {}).items():
+        if household and key.lower() == household:
+            continue
+        # Fields used by the public manor summary tiles.
+        summary = {k: manor[k] for k in ('knight', 'lord_id') if k in manor}
+        latest = max(manor.get('history') or [], key=lambda h: h.get('year') or 0, default=None)
+        if latest:
+            summary['history'] = [{k: latest[k] for k in
+                ('year', 'treasury', 'harvestOutcome', 'harvestResult', 'conflict') if k in latest}]
+        view['manors'][key] = summary
+    _public_chronicle(view)
+    return view
+
+
 @app.route('/api/player-load')
 @login_required
 def api_player_load():
-    """Scoped data endpoint for player clients.
-    Returns the same save data as /api/load for now; this is the controlled
-    path we can filter down in Phase 3 without touching the GM endpoint."""
+    """Avoid reading and projecting an unchanged file on every player poll."""
     path = get_save_path()
     if not path:
-        return jsonify({'status': 'no_config'})
-    if not path.exists():
-        return jsonify({'status': 'file_missing'})
+        return jsonify(status='no_config')
+    household = (session.get('household') or '').lower() if session.get('role') == 'player' else ''
     try:
-        data = path.read_text(encoding='utf-8')
-        binder = json.loads(data)
-        # Strip GM-only fields from every NPC before sending to players —
-        # except NPCs in the player's own household, whose skills/passions/
-        # stats stay visible (and editable, see /api/npc PATCH).
-        # `notes` is readable by everyone; `gm_notes` never leaves the GM view,
-        # not even for household members.
-        _GM_NPC_FIELDS = {'stats', 'passions', 'skills', 'gm_notes', 'statblock_template'}
-        user_hh = (session.get('household') or '').lower()
-
-        def _strip(npc):
-            if not isinstance(npc, dict):
-                return
-            if user_hh and (npc.get('household') or '').lower() == user_hh:
-                npc.pop('statblock_template', None)
-                npc.pop('gm_notes', None)
-                return
-            for f in _GM_NPC_FIELDS:
-                npc.pop(f, None)
-
-        for key in ('living', 'dead'):
-            npc_list = binder.get(key, [])
-            if isinstance(npc_list, list):
-                for npc in npc_list:
-                    _strip(npc)
-            elif isinstance(npc_list, dict):
-                for npc in npc_list.values():
-                    _strip(npc)
-        _strip_battle_notes(binder)
-        return app.response_class(json.dumps(binder), mimetype='application/json')
+        with path.open(encoding='utf-8') as stream:
+            # Atomic replacements change the inode. Stamp the opened file, so a
+            # concurrent save cannot pair a new body with an older validator.
+            st = os.fstat(stream.fileno())
+            stamp = (APP_VERSION, session['username'], session['role'], household,
+                     str(path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            tag = hashlib.sha256(repr(stamp).encode()).hexdigest()
+            if request.if_none_match.contains(tag):
+                response = app.response_class(status=304)
+            else:
+                binder = json.load(stream)
+                if not _valid_snapshot(binder):
+                    raise ValueError('Invalid campaign')
+                response = jsonify(_player_campaign(binder, household))
+        response.set_etag(tag)
+        response.headers['Cache-Control'] = 'private, no-store'
+        response.vary.add('Cookie')
+        return response
+    except FileNotFoundError:
+        return jsonify(status='file_missing')
     except Exception:
-        return jsonify({'error': 'Failed to load save data'}), 500
+        return jsonify(error='Failed to load save data'), 500
 
 
 @app.route('/api/save', methods=['POST'])
@@ -1357,10 +1404,9 @@ def api_save_relationships():
             if not user_hh:
                 return jsonify({'error': 'No household assigned'}), 403
 
-            hh_npc_ids = {
-                n['id'] for n in binder.get('npcs', binder.get('living', []) + binder.get('dead', []))
-                if (n.get('household') or '').lower() == user_hh
-            }
+            people = [n for n in _all_npcs(binder) if _published(n)]
+            visible_ids = {n['id'] for n in people}
+            hh_npc_ids = {n['id'] for n in people if (n.get('household') or '').lower() == user_hh}
 
             # Validate and filter: only accept well-formed relationships involving this household
             VALID_REL_TYPES = {
@@ -1377,15 +1423,17 @@ def api_save_relationships():
                 tgt = r.get('targetId', '')
                 rel_type = r.get('type', '')
                 if not isinstance(src, str) or not isinstance(tgt, str): continue
+                if not _visible_relationship(r, visible_ids): continue
                 if rel_type not in VALID_REL_TYPES: continue
                 if len(r.get('notes', '')) > 500: continue
                 if src not in hh_npc_ids and tgt not in hh_npc_ids: continue
                 hh_relationships.append(r)
 
-            # Preserve relationships that don't touch this household, replace the rest
+            # A player snapshot cannot replace hidden or unrelated links.
             preserved = [
                 r for r in binder.get('relationships', [])
-                if r.get('sourceId') not in hh_npc_ids and r.get('targetId') not in hh_npc_ids
+                if not _visible_relationship(r, visible_ids)
+                or (r.get('sourceId') not in hh_npc_ids and r.get('targetId') not in hh_npc_ids)
             ]
             binder['relationships'] = preserved + hh_relationships
         else:
@@ -1554,7 +1602,7 @@ def api_succession():
     err = _csrf_check()
     if err: return err
     data    = request.get_json(force=True)
-    user_hh = session.get('household', '').lower()
+    user_hh = (session.get('household') or '').lower()
     is_gm   = session.get('role') == 'gm'
 
     path = get_save_path()
@@ -1577,10 +1625,12 @@ def api_succession():
 
         def hh_of(npc_id, pool):
             npc = next((n for n in pool if n.get('id') == npc_id), None)
-            return (npc.get('household') or '').lower() if npc else None
+            return (npc.get('household') or '').lower() if npc and _published(npc) else None
 
         # Players may only act on their own household.
         if not is_gm:
+            if not user_hh:
+                return jsonify(error='No household assigned'), 403
             if not new_pk_id:
                 return jsonify({'error': 'new_pk_id is required'}), 400
             for npc_id in filter(None, [old_pk_id, new_pk_id]):
@@ -2696,9 +2746,10 @@ def _archive_battle(battle: dict) -> None:
     _write_battle(None, archive=battle)
 
 
-def _strip_battle_notes(binder):
+def _public_chronicle(binder):
     # Older Chronicle entries contain private round notes alongside public text.
     for entries in (binder.get('chronicle') or {}).values():
+        entries[:] = [entry for entry in entries if _published(entry)]
         for entry in entries:
             if entry.get('type') == 'battle':
                 for row in (entry.get('payload') or {}).get('roundLog', []):
@@ -4121,7 +4172,7 @@ def api_npc_household_update(npc_id):
         binder = _campaign_for_update(save_path)
         npc = next((n for n in binder.get('living', []) if n.get('id') == npc_id), None) \
            or next((n for n in binder.get('dead', []) if n.get('id') == npc_id), None)
-        if npc is None:
+        if npc is None or (not is_gm and not _published(npc)):
             return jsonify({'error': 'NPC not found'}), 404
         if not is_gm:
             user_hh = (session.get('household') or '').lower()
@@ -4160,7 +4211,7 @@ def api_npc_household_update(npc_id):
                 _push_notification(u['username'], 'npc_edit', text, npc_id)
     if changed:
         log.info('NPC %s edited by %s (%s)', npc_id, session['username'], ', '.join(changed))
-    resp_npc = {k: v for k, v in npc.items() if is_gm or k not in ('statblock_template', 'gm_notes')}
+    resp_npc = npc if is_gm else _player_npc(npc, user_hh)
     return jsonify({'ok': True, 'changed': changed, 'npc': resp_npc})
 
 
@@ -4580,7 +4631,7 @@ def api_bot_npcs():
     binder = _load_binder()
     if binder is None:
         return jsonify({'error': 'Save file not found'}), 503
-    npcs = [_safe_npc(n, year=binder.get('year')) for n in _all_npcs(binder)]
+    npcs = [_safe_npc(n, year=binder.get('year')) for n in _all_npcs(binder) if _published(n)]
     return jsonify({'npcs': npcs})
 
 @app.route('/api/bot/npc/<name_or_id>')
@@ -4589,8 +4640,9 @@ def api_bot_npc(name_or_id):
     binder = _load_binder()
     if binder is None:
         return jsonify({'error': 'Save file not found'}), 503
-    all_npcs = _all_npcs(binder)
-    all_rels = binder.get('relationships', [])
+    all_npcs = [n for n in _all_npcs(binder) if _published(n)]
+    ids = {n.get('id') for n in all_npcs}
+    all_rels = [r for r in binder.get('relationships', []) if _visible_relationship(r, ids)]
     needle = name_or_id.lower()
     for npc in all_npcs:
         if (npc.get('id') or '').lower() == needle or (npc.get('name') or '').lower() == needle:
@@ -4605,7 +4657,7 @@ def api_bot_chronicle():
     binder = _load_binder()
     if binder is None:
         return jsonify({'error': 'Save file not found'}), 503
-    _strip_battle_notes(binder)
+    _public_chronicle(binder)
     chronicle = binder.get('chronicle', {})
     numeric_keys = []
     for y in chronicle.keys():

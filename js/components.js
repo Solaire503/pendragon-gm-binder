@@ -682,7 +682,7 @@ function buildNpcCardHtml(npc, opts = {}) {
   const ageFlag = (() => {
     if (!calcAgeNow || npc.came_of_age) return null;
     const role = (npc.role || '').toLowerCase();
-    if (calcAgeNow >= 7  && calcAgeNow < 14 && ['baby','infant',''].includes(role) && !npc.page_placed) return 'page';
+    if (STORE.needsPagePlacement(npc)) return 'page';
     if (calcAgeNow >= 14 && ['page','oblate','druidic initiate'].includes(role)) return 'training';
     if (role === 'squire') {
       // Master = recorded training knight, else the other party of an active Squire relationship.
@@ -1413,8 +1413,7 @@ const Components = {
     if (!body.name) { Toast.show('Name cannot be empty', 'error'); return; }
     const res = await API.patch('/api/npc/' + id, body);
     if (!res.ok) { Toast.show(res.error || 'Failed to save', 'error'); return; }
-    const npc = STORE.getNpc(id);
-    if (npc && res.data.npc) Object.assign(npc, res.data.npc);
+    STORE.applyPlayerNpc(id, res.data.npc || body);
     Modal.close();
     Toast.show((res.data.changed || []).length ? 'Saved — the GM has been notified' : 'No changes to save', 'success');
     this.openNpcCard(id);
@@ -1839,28 +1838,29 @@ const Components = {
   // PATCH and never look at the answer. If the server refused it (expired
   // session, Cloudflare challenge, household mismatch…) the card showed the
   // new state until the next 30s refresh quietly put it back — which players
-  // reported as "the binder won't update" (GitHub #16). Now: apply, wait,
-  // and on failure roll back and say why.
+  // reported as "the binder won't update" (GitHub #16). Wait for the server
+  // before applying the change, and explain any failure.
   async _applyHouseholdEdit(id, changes, mutate) {
     const npc = STORE.getNpc(id);
     if (!npc) return false;
-    const snapNpc  = JSON.parse(JSON.stringify(npc));
-    const snapRels = JSON.parse(JSON.stringify(STORE.relationships));
-    if (typeof mutate === 'function') mutate();
-    STORE.updateNpc(id, changes);
-    if (isGM()) return true;
-
-    const res = await API.patch(`/api/npc/${id}`, changes);
-    if (res.ok) {
-      if (res.data && res.data.npc) Object.assign(npc, res.data.npc);
+    if (isGM()) {
+      if (mutate) mutate();
+      STORE.updateNpc(id, changes);
       return true;
     }
 
-    // Roll the optimistic edit back so the card matches what is on disk.
-    Object.keys(npc).forEach(k => delete npc[k]);
-    Object.assign(npc, snapNpc);
-    STORE.relationships.splice(0, STORE.relationships.length, ...snapRels);
-    STORE.save();
+    // Wait for acknowledgement. A placement by itself must never schedule a
+    // replacement of the household's entire relationship list.
+    const res = await API.patch(`/api/npc/${id}`, changes);
+    if (res.ok) {
+      STORE.applyPlayerNpc(id, res.data?.npc || changes);
+      if (mutate) {
+        mutate();
+        STORE.save();
+      }
+      return true;
+    }
+
     const why = res.status === 401
       ? 'your login session has expired — refresh the page and sign in again'
       : res.status === 0
